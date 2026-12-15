@@ -10,6 +10,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -84,5 +85,8 @@ class AiSocialMediaViewModelTest {
         assertEquals("manual", viewModel.internalBackups.value.single().reason)
         assertEquals(seeded, viewModel.internalBackupInfo.value?.file)
         assertTrue(viewModel.backupStatusMessage.value == null)
+        // Nothing is generating at startup, so no wake lock / screen-on flag
+        // should be held (isGenerating drives both).
+        assertFalse(viewModel.isGenerating.value)
     }
 }

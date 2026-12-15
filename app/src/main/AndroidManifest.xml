@@ -4,6 +4,10 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Held (partial wake lock) only while AI generation is running, so the
+         CPU doesn't sleep and stall in-flight requests or background image
+         generation. Released as soon as generation finishes. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Lets the auto-updater open the system installer for a downloaded APK.
          The user still has to confirm the install; on Android 8+ they may also
          need to grant "install unknown apps" for AI Social Media first. -->

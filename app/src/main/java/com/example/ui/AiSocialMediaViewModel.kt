@@ -1,7 +1,9 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
+import android.os.PowerManager
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -123,6 +125,15 @@ sealed interface EventModalState {
         val isRegeneratingResponses: Boolean = false,
         val errorMessage: String? = null
     ) : EventModalState
+}
+
+/** True only while event work is actually running (not parked awaiting a tap). */
+internal fun EventModalState.isActivelyGenerating(): Boolean = when (this) {
+    EventModalState.GeneratingEvent -> true
+    is EventModalState.Resolving -> true
+    is EventModalState.Resolved -> isRegeneratingResponses
+    EventModalState.Closed -> false
+    is EventModalState.GenerationFailed, is EventModalState.Ready -> false
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -405,6 +416,76 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     private val _proactiveDmError = MutableStateFlow<String?>(null)
     val proactiveDmError: StateFlow<String?> = _proactiveDmError.asStateFlow()
 
+    /**
+     * True while any AI generation is actively running: feed pulse, compose
+     * reactions, thread/DM replies, portrait, event generate/resolve/
+     * regenerate, history regeneration, relationship-title generation,
+     * proactive DMs, and the background post-image work (generation progress
+     * stays non-null, and its queue stays non-empty, until the images finish
+     * even after the text phase hides its loading card).
+     *
+     * The UI uses this to keep the screen on (FLAG_KEEP_SCREEN_ON in
+     * MainActivity) and [setGenerationWakeLock] holds a partial wake lock for
+     * the same span, so the phone can't sleep/lock mid-generation and stall
+     * or time out the in-flight requests.
+     *
+     * A generation paused on the BeaverNet key dialog counts as *not*
+     * generating: it is suspended awaiting user input, and holding the device
+     * awake for that indefinitely would just drain the battery.
+     */
+    val isGenerating: StateFlow<Boolean> = combine(
+        combine(
+            _feedTaskState, _composeTaskState, _threadTaskState, _chatTaskState, _portraitGenState
+        ) { feed, compose, thread, chat, portrait ->
+            feed is AiTaskState.Loading || compose is AiTaskState.Loading ||
+                thread is AiTaskState.Loading || chat is AiTaskState.Loading ||
+                portrait is AiTaskState.Loading
+        },
+        combine(
+            _eventModalState, _regeneratingHistoryId, _generatingTitleFor, _proactiveDmLoading
+        ) { event, regenerating, generatingTitle, proactive ->
+            event.isActivelyGenerating() || regenerating != null ||
+                generatingTitle != null || proactive
+        },
+        combine(generationProgress, imageQueuePositions) { progress, queuedImages ->
+            progress != null || queuedImages.isNotEmpty()
+        },
+        _beaverKeyIssueMessage
+    ) { taskLoading, eventLoading, mediaLoading, pausedForKey ->
+        pausedForKey == null && (taskLoading || eventLoading || mediaLoading)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    private var generationWakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * Holds/releases the partial wake lock that keeps the CPU (and therefore
+     * in-flight generation requests and background image work) running even
+     * if the screen turns off or the app is backgrounded mid-generation.
+     * Created lazily so construction never touches PowerManager, and
+     * best-effort: a wake-lock failure must never break generation.
+     */
+    private fun setGenerationWakeLock(shouldHold: Boolean) {
+        try {
+            if (shouldHold) {
+                val lock = generationWakeLock ?: (getApplication<Application>().getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:generation")
+                    ?.apply { setReferenceCounted(false) }
+                    ?: return
+                generationWakeLock = lock
+                if (!lock.isHeld) lock.acquire()
+            } else {
+                generationWakeLock?.takeIf { it.isHeld }?.release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to ${if (shouldHold) "acquire" else "release"} generation wake lock", e)
+        }
+    }
+
+    override fun onCleared() {
+        setGenerationWakeLock(false)
+        super.onCleared()
+    }
+
     private val _unreadDmCharacterIds = MutableStateFlow<Set<String>>(emptySet())
     val unreadDmCharacterIds: StateFlow<Set<String>> = _unreadDmCharacterIds.asStateFlow()
 
@@ -495,6 +576,11 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             repository.proactiveDmEvents.collect { outcome ->
                 handleProactiveDmOutcome(outcome)
             }
+        }
+        // Keep the CPU awake while generating (see isGenerating) so device
+        // sleep can't stall in-flight requests or background image work.
+        viewModelScope.launch {
+            isGenerating.collect { generating -> setGenerationWakeLock(generating) }
         }
     }
 

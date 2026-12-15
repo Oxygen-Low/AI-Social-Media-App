@@ -2,6 +2,7 @@ package com.example
 
 import android.graphics.Color
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -32,6 +33,7 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -116,6 +118,22 @@ class MainActivity : ComponentActivity() {
         setContent {
             val viewModel: AiSocialMediaViewModel = viewModel()
             val activeTheme by viewModel.activeTheme.collectAsStateWithLifecycle()
+            val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
+
+            // Generation (feed pulses, image queues, portraits, ...) can run
+            // for minutes; keep the screen from timing out and locking while
+            // it runs. The ViewModel's partial wake lock covers the CPU side
+            // if the screen is turned off or the app is backgrounded anyway.
+            DisposableEffect(isGenerating) {
+                if (isGenerating) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                onDispose {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
 
             LaunchedEffect(activeTheme) {
                 val palette = paletteFor(activeTheme)
