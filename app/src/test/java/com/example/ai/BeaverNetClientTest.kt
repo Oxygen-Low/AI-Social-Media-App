@@ -117,12 +117,84 @@ class BeaverNetClientTest {
     }
 
     @Test
-    fun `queue busy detection covers waiting slots and full concurrency`() {
-        assertTrue(BeaverNetModels.isQueueBusy(1, 0, 8, false))
-        assertTrue(BeaverNetModels.isQueueBusy(0, 8, 8, false))
+    fun `queue busy detection covers generating, queue, waiting slots, and full`() {
+        assertTrue(BeaverNetModels.isQueueBusy(1, 0, 0, false))
+        assertTrue(BeaverNetModels.isQueueBusy(0, 1, 0, false))
+        assertTrue(BeaverNetModels.isQueueBusy(0, 0, 3, false))
         assertTrue(BeaverNetModels.isQueueBusy(0, 0, 0, true))
-        assertFalse(BeaverNetModels.isQueueBusy(0, 1, 8, false))
         assertFalse(BeaverNetModels.isQueueBusy(0, 0, 0, false))
+    }
+
+    @Test
+    fun `real queue payload marks GLM busy and it is skipped`() {
+        // Shape of GET /v1/queue when GLM is generating with requests waiting.
+        val payload = """{"data":[
+          {"upstreamId":"7a4a","maxConcurrency":null,"activeCount":1,"queueLength":2,
+           "queue":[{"position":1},{"position":2}],"waitingForSlot":2,"full":false,
+           "models":[{"model":"vllm8000-reasoning/GLM-Steam-320B-A18B-v2",
+                      "maxConcurrency":1,"activeCount":1,"waitingForSlot":2}],
+           "name":"r00t"},
+          {"upstreamId":"idle","maxConcurrency":null,"activeCount":0,"queueLength":0,
+           "queue":[],"waitingForSlot":0,"full":false,"models":[],"name":"Idle"}
+        ]}"""
+        val busy = BeaverNetModels.parseBusyQueueModels(payload)
+        assertEquals(setOf(BeaverNetModels.queueMatchKey(BeaverNetModels.GLM_STEAM)), busy)
+
+        val ordered = BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = busy)
+        assertFalse(BeaverNetModels.GLM_STEAM in ordered)
+        assertEquals(BeaverNetModels.DEEPSEEK_FLASH, ordered.first())
+    }
+
+    @Test
+    fun `GLM is skipped while it is generating even with no queue`() {
+        val payload = """{"data":[{"models":[{"model":"vllm8000-reasoning/GLM-Steam-320B-A18B-v2",
+          "maxConcurrency":8,"activeCount":1,"waitingForSlot":0}]}]}"""
+        val busy = BeaverNetModels.parseBusyQueueModels(payload)
+        assertFalse(
+            BeaverNetModels.GLM_STEAM in
+                BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = busy)
+        )
+    }
+
+    @Test
+    fun `GLM is skipped based on upstream queue counters alone`() {
+        val payload = """{"data":[{"waitingForSlot":2,"queueLength":2,
+          "models":[{"model":"vllm8000-reasoning/GLM-Steam-320B-A18B-v2",
+                     "maxConcurrency":1,"activeCount":0,"waitingForSlot":0}]}]}"""
+        val busy = BeaverNetModels.parseBusyQueueModels(payload)
+        assertTrue(BeaverNetModels.queueMatchKey(BeaverNetModels.GLM_STEAM) in busy)
+    }
+
+    @Test
+    fun `GLM queue matching accepts full, queue, and tail names`() {
+        val forms = listOf(
+            BeaverNetModels.GLM_STEAM,
+            BeaverNetModels.bareName(BeaverNetModels.GLM_STEAM),
+            "GLM-Steam-320B-A18B-v2"
+        )
+        for (form in forms) {
+            assertFalse(
+                "form=$form",
+                BeaverNetModels.GLM_STEAM in BeaverNetModels.orderedModels(
+                    hasImage = false, queuedBareModels = setOf(form)
+                )
+            )
+        }
+    }
+
+    @Test
+    fun `GLM is skipped while another request from this client is in flight`() {
+        val queued = BeaverNetModels.withInFlightGlm(emptySet(), setOf(BeaverNetModels.GLM_STEAM))
+        assertFalse(
+            BeaverNetModels.GLM_STEAM in
+                BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = queued)
+        )
+        assertTrue(
+            BeaverNetModels.GLM_STEAM in BeaverNetModels.orderedModels(
+                hasImage = false,
+                queuedBareModels = BeaverNetModels.withInFlightGlm(emptySet(), emptySet())
+            )
+        )
     }
 
     @Test
