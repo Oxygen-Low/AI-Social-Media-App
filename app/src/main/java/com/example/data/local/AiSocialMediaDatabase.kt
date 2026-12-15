@@ -18,7 +18,7 @@ import java.io.File
         SaveSlotEntity::class,
         HistoryEntryEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class AiSocialMediaDatabase : RoomDatabase() {

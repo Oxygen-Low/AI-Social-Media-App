@@ -78,19 +78,17 @@ $env:KEY_ALIAS = "upload"
 
 ## 2. Cut a release
 
-Push a version tag — that's the whole trigger:
-
-```bash
-git tag v1.2.3
-git push origin v1.2.3
-```
+Push to `main` — that's the whole trigger. Every push publishes a new stable
+release:
 
 `.github/workflows/release.yml` then:
 
-1. Derives `versionName` from the tag (`v1.2.3` → `1.2.3`) and sets
-   `versionCode` to the workflow run number — strictly increasing, which
-   Android requires for in-place updates (never override it to a lower/equal
-   value than an already-shipped build).
+1. Looks at the latest stable GitHub Release. `versionName` becomes the next
+   patch (`1.2.3` → `1.2.4`; the very first release is `1.0.0`), and
+   `versionCode` becomes the previous release's `versionCode` + 1, starting at
+   `1` when no release exists yet. Both strictly increase, which Android
+   requires for in-place updates — never override `versionCode` with a
+   lower/equal value than an already-shipped build.
 2. Decodes `KEYSTORE_BASE64`, runs `testDebugUnitTest`, builds
    `assembleRelease`, and verifies the APK signature with `apksigner`.
 3. Publishes a GitHub Release containing:
@@ -99,14 +97,24 @@ git push origin v1.2.3
    - `update.json` — `{versionName, versionCode, tag, apkName, apkUrl, sha256}`,
      which is exactly what the in-app updater reads.
 
+Releases are always **stable** (never prereleases), so the auto-updater will
+offer every published build to users.
+
+To choose the version name explicitly, push a version tag instead:
+
+```bash
+git tag v1.2.3
+git push origin v1.2.3
+```
+
+The tag supplies `versionName`; `versionCode` still auto-increments from the
+latest release. You can also run **Actions → Release → Run workflow** manually;
+blank inputs use the same automatic versioning as a `main` push, and custom
+inputs override it.
+
 Release notes are auto-generated; categorize commits/PRs with `enhancement`,
 `feature`, `bug`, or `fix` labels (see `.github/release.yml`), or edit the
 notes after publishing.
-
-For a test build without a tag, use **Actions → Release → Run workflow**:
-leave the inputs blank for a `0.0.0-dev.<run>` build, published as a
-*prerelease*. The updater only follows the latest **stable** release, so
-prereleases never prompt real users.
 
 ## 3. How the in-app updater behaves
 

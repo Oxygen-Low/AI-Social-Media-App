@@ -20,6 +20,7 @@ import com.example.data.local.RandomEventDraft
 import com.example.data.local.RelationshipTitleType
 import com.example.data.local.SocialPostEntity
 import com.example.data.local.UserProfileEntity
+import com.example.data.local.d20TierLabel
 import com.example.ui.theme.AppThemeOption
 import com.example.update.AppUpdateRepository
 import com.example.update.AvailableUpdate
@@ -71,6 +72,12 @@ data class ConversationPreview(
     val lastMessage: DirectMessageEntity?
 )
 
+data class D20RevealData(
+    val roll: Int,
+    val tierLabel: String,
+    val wasRolled: Boolean
+)
+
 data class ImpactBannerData(
     val historyEntryId: String? = null,
     val dmCharacterId: String? = null,
@@ -100,6 +107,9 @@ sealed interface EventModalState {
     data class Resolved(
         val draft: RandomEventDraft,
         val entry: HistoryEntryDisplay,
+        // Kept in memory only for this open modal session; never persisted.
+        val chosenD20: Int,
+        val wasRolled: Boolean = true,
         val isRegeneratingResponses: Boolean = false,
         val errorMessage: String? = null
     ) : EventModalState
@@ -289,6 +299,13 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     private val _topImpactBanner = MutableStateFlow<ImpactBannerData?>(null)
     val topImpactBanner: StateFlow<ImpactBannerData?> = _topImpactBanner.asStateFlow()
+
+    private val _d20Reveal = MutableStateFlow<D20RevealData?>(null)
+    val d20Reveal: StateFlow<D20RevealData?> = _d20Reveal.asStateFlow()
+
+    fun dismissD20Reveal() {
+        _d20Reveal.value = null
+    }
 
     private val _regeneratingHistoryId = MutableStateFlow<String?>(null)
     val regeneratingHistoryId: StateFlow<String?> = _regeneratingHistoryId.asStateFlow()
@@ -784,12 +801,12 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         ) return
         val preserveDice = when (val cur = _eventModalState.value) {
             is EventModalState.Ready -> cur.diceRollEnabled
-            is EventModalState.Resolved -> cur.entry.entity.diceRollEnabled
+            is EventModalState.Resolved -> !cur.wasRolled
             else -> true
         }
         val preserveManualD20 = when (val cur = _eventModalState.value) {
             is EventModalState.Ready -> cur.manualD20
-            is EventModalState.Resolved -> cur.entry.entity.d20Value.coerceIn(1, 20)
+            is EventModalState.Resolved -> cur.chosenD20.coerceIn(1, 20)
             else -> 12
         }
         _eventModalState.value = EventModalState.GeneratingEvent
@@ -845,22 +862,28 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 val resolved = repository.resolveEventAndSave(
                     eventDraft = current.draft,
                     selectedOptionIndex = current.selectedOptionIndex,
-                    diceRollEnabled = current.diceRollEnabled,
                     d20Value = d20
                 )
                 val display = resolved.entry.toDisplay()
                 _eventModalState.value = EventModalState.Resolved(
                     draft = current.draft,
-                    entry = display
+                    entry = display,
+                    chosenD20 = d20,
+                    wasRolled = current.diceRollEnabled
+                )
+                _d20Reveal.value = D20RevealData(
+                    roll = d20,
+                    tierLabel = d20TierLabel(d20),
+                    wasRolled = current.diceRollEnabled
                 )
                 showImpactBanner(
                     entryId = resolved.entry.id,
-                    badgeLabel = "Event · d20 ($d20)",
+                    badgeLabel = "Event Resolved",
                     previewText = resolved.shortPopupSummary,
                     isEvent = true
                 )
                 maybeScheduleAutoProactiveDm(
-                    triggerContext = "Player just resolved event \"${current.draft.title}\" (d20=$d20)",
+                    triggerContext = "Player just resolved event \"${current.draft.title}\"",
                     probability = 0.70f,
                     initialDelayMs = 5_000L
                 )
@@ -885,19 +908,20 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 val resolved = repository.resolveEventAndSave(
                     eventDraft = current.draft,
                     selectedOptionIndex = entity.selectedOptionIndex,
-                    diceRollEnabled = entity.diceRollEnabled,
-                    d20Value = entity.d20Value.coerceIn(1, 20),
+                    d20Value = current.chosenD20,
                     existingHistoryId = entity.id,
                     previousResultDescription = entity.resultDescription
                 )
                 _eventModalState.value = EventModalState.Resolved(
                     draft = current.draft,
                     entry = resolved.entry.toDisplay(),
+                    chosenD20 = current.chosenD20,
+                    wasRolled = current.wasRolled,
                     isRegeneratingResponses = false
                 )
                 showImpactBanner(
                     entryId = resolved.entry.id,
-                    badgeLabel = "Event Updated · d20 (${resolved.entry.d20Value})",
+                    badgeLabel = "Event Updated",
                     previewText = resolved.shortPopupSummary,
                     isEvent = true
                 )
@@ -926,7 +950,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                     }
                     showImpactBanner(
                         entryId = resolved.entry.id,
-                        badgeLabel = "Event Updated · d20 (${resolved.entry.d20Value})",
+                        badgeLabel = "Event Updated",
                         previewText = resolved.shortPopupSummary,
                         isEvent = true
                     )

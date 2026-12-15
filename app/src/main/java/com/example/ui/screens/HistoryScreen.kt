@@ -55,7 +55,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.HistoryEntryDisplay
 import com.example.data.local.HistoryEntryType
-import com.example.data.local.d20TierLabel
 import com.example.ui.components.RelationshipScoreColor
 import com.example.ui.components.formatSignedScore
 import com.example.ui.theme.LocalAiSocialMediaColors
@@ -252,8 +251,7 @@ fun HistoryScreen(
                                                 Spacer(modifier = Modifier.width(5.dp))
                                                 Text(
                                                     text = if (isEvent) {
-                                                        val modeLabel = if (entity.diceRollEnabled) "Rolled" else "Picked"
-                                                        "$modeLabel d20: ${entity.d20Value} · ${d20TierLabel(entity.d20Value)}"
+                                                        "Universe Event"
                                                     } else {
                                                         entity.trendingTag?.let { "Post · #$it" } ?: "Your Post"
                                                     },

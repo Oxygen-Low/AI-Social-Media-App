@@ -104,21 +104,50 @@ object BeaverNetModels {
     /** Models verified to accept image input (checked against GET /v1/models). */
     val visionCapable: Set<String> = setOf(GLM_STEAM, DEEPSEEK_FLASH)
 
+    /**
+     * Context windows reported by BeaverNet. GLM is intentionally first for
+     * quick, small prompts, but long-memory prompts must skip it instead of
+     * burning a failed attempt.
+     */
+    val contextWindowTokens: Map<String, Int> = mapOf(
+        GLM_STEAM to 32_000,
+        DEEPSEEK_FLASH to 1_048_576,
+        ARTEMIS to 109_000,
+        // Not advertised reliably; use a conservative value that still handles memory.
+        ORNITH to 65_536
+    )
+
     /** "iamroot/vllm8000-reasoning/GLM-..." -> "vllm8000-reasoning/GLM-..." (queue endpoint naming). */
     fun bareName(modelId: String): String = modelId.substringAfter('/', modelId)
 
     fun isQueueBusy(waitingForSlot: Int, activeCount: Int, maxConcurrency: Int, full: Boolean): Boolean =
         full || waitingForSlot > 0 || (maxConcurrency > 0 && activeCount >= maxConcurrency)
 
+    /** Conservative character-based estimate; English is ~4 chars per token. */
+    fun estimatePromptTokens(vararg text: String): Int =
+        text.sumOf { it.length } / 4 + 128
+
+    fun fitsContext(model: String, promptTokens: Int, maxOutputTokens: Int): Boolean {
+        val window = contextWindowTokens[model] ?: 32_000
+        return promptTokens + maxOutputTokens + 512 <= window
+    }
+
     /**
      * Models to try for one request, in order. The first-choice GLM model is
      * skipped entirely while its upstream queue is busy; vision-incapable
-     * models are skipped when the request includes an image.
+     * models are skipped when the request includes an image; and models whose
+     * context is too small for this prompt+output are skipped before the call.
      */
-    fun orderedModels(hasImage: Boolean, queuedBareModels: Set<String>): List<String> =
+    fun orderedModels(
+        hasImage: Boolean,
+        queuedBareModels: Set<String>,
+        promptTokens: Int = 0,
+        maxOutputTokens: Int = 0
+    ): List<String> =
         preferred.filter { model ->
             (!hasImage || model in visionCapable) &&
-                !(model == GLM_STEAM && bareName(model) in queuedBareModels)
+                !(model == GLM_STEAM && bareName(model) in queuedBareModels) &&
+                (promptTokens <= 0 || fitsContext(model, promptTokens, maxOutputTokens))
         }
 
     /** Drops models still inside a rate-limit cooldown (see BeaverNetClient). */
@@ -168,6 +197,7 @@ class BeaverNetClient(
     ): String {
         var pausesLeft = MAX_KEY_PAUSES_PER_REQUEST
         val failures = mutableListOf<Pair<String, BeaverErrorKind>>()
+        val promptTokens = BeaverNetModels.estimatePromptTokens(system, userPrompt)
 
         while (true) {
             val key = apiKeyProvider().trim()
@@ -181,11 +211,15 @@ class BeaverNetClient(
             }
 
             failures.clear()
-            val models = orderedModels(hasImage = imageBitmap != null)
+            val models = orderedModels(
+                hasImage = imageBitmap != null,
+                promptTokens = promptTokens,
+                maxOutputTokens = maxTokens
+            )
             if (models.isEmpty()) {
                 throw BeaverNetException(
-                    "All BeaverNet models are currently rate-limited, queued, or " +
-                        "unavailable for this request. Try again in a few minutes."
+                    "All BeaverNet models are currently rate-limited, queued, unavailable, " +
+                        "or have too small a context for this request. Try again in a few minutes."
                 )
             }
             val messages = listOf(
@@ -243,6 +277,9 @@ class BeaverNetClient(
     ): String {
         var pausesLeft = MAX_KEY_PAUSES_PER_REQUEST
         val failures = mutableListOf<Pair<String, BeaverErrorKind>>()
+        val promptTokens = BeaverNetModels.estimatePromptTokens(
+            messages.joinToString("\n") { it.content }
+        )
 
         while (true) {
             val key = apiKeyProvider().trim()
@@ -256,11 +293,15 @@ class BeaverNetClient(
             }
 
             failures.clear()
-            val models = orderedModels(hasImage = false)
+            val models = orderedModels(
+                hasImage = false,
+                promptTokens = promptTokens,
+                maxOutputTokens = STREAM_OUTPUT_RESERVE_TOKENS
+            )
             if (models.isEmpty()) {
                 throw BeaverNetException(
-                    "All BeaverNet models are currently rate-limited, queued, or " +
-                        "unavailable for this request. Try again in a few minutes."
+                    "All BeaverNet models are currently rate-limited, queued, unavailable, " +
+                        "or have too small a context for this request. Try again in a few minutes."
                 )
             }
             var retryAfterPause = false
@@ -406,8 +447,17 @@ class BeaverNetClient(
         busy
     }
 
-    private suspend fun orderedModels(hasImage: Boolean): List<String> {
-        val curated = BeaverNetModels.orderedModels(hasImage, fetchQueuedBareModels())
+    private suspend fun orderedModels(
+        hasImage: Boolean,
+        promptTokens: Int,
+        maxOutputTokens: Int
+    ): List<String> {
+        val curated = BeaverNetModels.orderedModels(
+            hasImage = hasImage,
+            queuedBareModels = fetchQueuedBareModels(),
+            promptTokens = promptTokens,
+            maxOutputTokens = maxOutputTokens
+        )
         return BeaverNetModels.filterUnavailable(
             curated, unavailableSnapshot(), System.currentTimeMillis()
         )
@@ -574,6 +624,7 @@ class BeaverNetClient(
         const val ATTEMPT_TIMEOUT_MS = 150_000L
         const val QUEUE_CACHE_TTL_MS = 30_000L
         const val MAX_KEY_PAUSES_PER_REQUEST = 2
+        const val STREAM_OUTPUT_RESERVE_TOKENS = 2048
         const val DEFAULT_MODEL_COOLDOWN_SEC = 60L
         const val MISSING_KEY_MESSAGE =
             "No BeaverNet API key has been entered yet, and text generation needs one. " +

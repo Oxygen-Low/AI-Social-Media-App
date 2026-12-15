@@ -131,8 +131,6 @@ object SlotSnapshotCodec {
                     put("optionsJson", h.optionsJson)
                     put("selectedOptionIndex", h.selectedOptionIndex)
                     put("selectedOptionLabel", h.selectedOptionLabel)
-                    put("diceRollEnabled", h.diceRollEnabled)
-                    put("d20Value", h.d20Value)
                     put("accountThoughtsJson", h.accountThoughtsJson)
                     put("linkedPostId", h.linkedPostId ?: JSONObject.NULL)
                     put("trendingTag", h.trendingTag ?: JSONObject.NULL)
@@ -264,8 +262,6 @@ object SlotSnapshotCodec {
                     optionsJson = h.optString("optionsJson", "[]"),
                     selectedOptionIndex = h.optInt("selectedOptionIndex", -1),
                     selectedOptionLabel = h.optString("selectedOptionLabel", ""),
-                    diceRollEnabled = h.optBoolean("diceRollEnabled", true),
-                    d20Value = h.optInt("d20Value", 0),
                     accountThoughtsJson = h.optString("accountThoughtsJson", "[]"),
                     linkedPostId = h.optNullableString("linkedPostId"),
                     trendingTag = h.optNullableString("trendingTag"),

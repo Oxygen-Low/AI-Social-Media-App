@@ -24,4 +24,5 @@ build-tools `36.0.0`).
 A signed release build needs an upload keystore — create one and wire up
 the env vars / GitHub secrets exactly as described in
 [RELEASING.md](RELEASING.md#1-signing-key--create-it-once-then-add-github-secrets);
-the same file covers cutting a release (`git tag vX.Y.Z && git push origin vX.Y.Z`).
+the same file covers publishing a release (every push to `main` publishes
+automatically; `versionCode` is auto-incremented from the previous release).

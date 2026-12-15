@@ -57,6 +57,7 @@ import com.example.ui.AiSocialMediaViewModel
 import com.example.ui.AppUpdateState
 import com.example.ui.components.AppUpdateDialog
 import com.example.ui.components.BeaverKeyIssueDialog
+import com.example.ui.components.D20RevealDialog
 import com.example.ui.components.EventGeneratorSheet
 import com.example.ui.components.TopImpactBanner
 import com.example.ui.screens.CastDirectoryScreen
@@ -163,6 +164,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
     val generatedPortraitPath by viewModel.generatedPortraitPath.collectAsStateWithLifecycle()
     val historyEntries by viewModel.historyEntries.collectAsStateWithLifecycle()
     val eventModalState by viewModel.eventModalState.collectAsStateWithLifecycle()
+    val d20Reveal by viewModel.d20Reveal.collectAsStateWithLifecycle()
     val topImpactBanner by viewModel.topImpactBanner.collectAsStateWithLifecycle()
     val regeneratingHistoryId by viewModel.regeneratingHistoryId.collectAsStateWithLifecycle()
     val generatingTitleFor by viewModel.generatingTitleFor.collectAsStateWithLifecycle()
@@ -639,6 +641,11 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
             onCancel = { viewModel.cancelBeaverKeyIssue() }
         )
     }
+
+    D20RevealDialog(
+        reveal = d20Reveal,
+        onDismiss = { viewModel.dismissD20Reveal() }
+    )
 
     EventGeneratorSheet(
         state = eventModalState,

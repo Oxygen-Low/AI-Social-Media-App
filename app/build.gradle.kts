@@ -5,9 +5,10 @@ plugins {
   alias(libs.plugins.secrets)
 }
 
-// Release versioning: defaults for local builds, overridden by CI from the git tag.
-// The release workflow (.github/workflows/release.yml) sets VERSION_NAME (tag without
-// the leading "v") and VERSION_CODE (workflow run number, strictly increasing).
+// Release versioning: defaults for local builds, overridden by CI from the release
+// workflow. The workflow (.github/workflows/release.yml) sets VERSION_NAME
+// (tag or auto-bumped version) and VERSION_CODE (previous release's code + 1,
+// starting at 1 when there are no releases yet; strictly increasing for updates).
 val releaseVersionName =
   providers.environmentVariable("VERSION_NAME").orNull?.takeIf { it.isNotBlank() } ?: "1.0.0"
 val releaseVersionCode =
@@ -129,6 +130,8 @@ dependencies {
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)
   testImplementation(libs.junit)
+  // Real org.json for JVM unit tests (android.jar only ships method stubs).
+  testImplementation("org.json:json:20240303")
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
   androidTestImplementation(platform(libs.androidx.compose.bom))

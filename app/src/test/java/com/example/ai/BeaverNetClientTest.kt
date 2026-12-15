@@ -40,6 +40,68 @@ class BeaverNetClientTest {
     }
 
     @Test
+    fun `long memory prompts skip models with a small context window`() {
+        assertEquals(
+            listOf(
+                BeaverNetModels.DEEPSEEK_FLASH,
+                BeaverNetModels.ARTEMIS,
+                BeaverNetModels.ORNITH
+            ),
+            BeaverNetModels.orderedModels(
+                hasImage = false,
+                queuedBareModels = emptySet(),
+                promptTokens = 30_000,
+                maxOutputTokens = 4_096
+            )
+        )
+
+        assertEquals(
+            listOf(BeaverNetModels.DEEPSEEK_FLASH, BeaverNetModels.ARTEMIS),
+            BeaverNetModels.orderedModels(
+                hasImage = false,
+                queuedBareModels = emptySet(),
+                promptTokens = 100_000,
+                maxOutputTokens = 4_096
+            )
+        )
+    }
+
+    @Test
+    fun `large image prompts keep only vision models that fit`() {
+        assertEquals(
+            listOf(BeaverNetModels.DEEPSEEK_FLASH),
+            BeaverNetModels.orderedModels(
+                hasImage = true,
+                queuedBareModels = emptySet(),
+                promptTokens = 30_000,
+                maxOutputTokens = 8_192
+            )
+        )
+    }
+
+    @Test
+    fun `prompt token estimate grows with characters`() {
+        val small = BeaverNetModels.estimatePromptTokens("hello")
+        val large = BeaverNetModels.estimatePromptTokens("x".repeat(40_000))
+        assertTrue(large > small)
+        assertEquals(10_128, large)
+    }
+
+    @Test
+    fun `d20 references are stripped from saved prose`() {
+        assertEquals(
+            "The crowd gasped at a dramatic turn before the applause.",
+            stripD20References("The crowd gasped at a critical success before the applause.")
+        )
+        assertEquals(
+            "It was a dramatic turn, and the shop noticed.",
+            stripD20References("It was rolled a 15, and the shop noticed.")
+        )
+        assertFalse(stripD20References("The d20 result was 15/20.").contains("d20"))
+        assertFalse(stripD20References("The d20 result was 15/20.").contains("15/20"))
+    }
+
+    @Test
     fun `rate-limited models are filtered out during cooldown only`() {
         val now = 1_000_000L
         val unavailable = mapOf(

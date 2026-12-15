@@ -121,8 +121,6 @@ data class HistoryEntryEntity(
     val optionsJson: String = "[]",
     val selectedOptionIndex: Int = -1,
     val selectedOptionLabel: String = "",
-    val diceRollEnabled: Boolean = true,
-    val d20Value: Int = 0,
     val accountThoughtsJson: String = "[]",
     val linkedPostId: String? = null,
     val trendingTag: String? = null,
