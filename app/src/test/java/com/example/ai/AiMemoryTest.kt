@@ -277,6 +277,28 @@ class AiMemoryTest {
     }
 
     @Test
+    fun `memory labels entries by simulation day not wall-clock age`() {
+        val mem = AiMemorySnapshot(
+            userProfile = user,
+            characters = listOf(maya, leo),
+            historyEntries = listOf(event.copy(dayIndex = 4)),
+            posts = listOf(
+                oldPost.copy(dayIndex = 2),
+                recentPost.copy(dayIndex = 5)
+            ),
+            comments = comments.map { it.copy(dayIndex = 5) },
+            messages = mayaMessages.map { it.copy(dayIndex = 5) },
+            nowMs = now,
+            currentDay = 5
+        ).toMemory()
+
+        val text = mem.renderPublic(AiMemoryBudget.STANDARD)
+        assertTrue(text.contains("Day 5 · today"))
+        assertTrue(text.contains("Day 2 · 3d ago"))
+        assertTrue(text.contains("Day 4 · yesterday"))
+    }
+
+    @Test
     fun `excluded post is not repeated in timeline memory`() {
         val text = memory().renderPublic(AiMemoryBudget.STANDARD, excludePostId = recentPost.id)
 

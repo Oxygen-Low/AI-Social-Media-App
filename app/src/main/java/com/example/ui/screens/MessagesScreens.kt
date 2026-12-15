@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -114,33 +115,26 @@ fun InboxScreen(
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "Direct chats saved offline with your AI cast",
+                            text = "Direct chats saved offline · new DMs arrive when a day ends",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    // Proactive DMs only arrive at day-end (when a Pulse,
+                    // post, or event opens the next day) — never on tap.
                     FilledTonalButton(
                         onClick = onTriggerProactiveDm,
-                        enabled = !isGeneratingProactiveDm,
+                        enabled = false,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier.testTag("inbox_proactive_dm_button")
                     ) {
-                        if (isGeneratingProactiveDm) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Incoming...")
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.AutoAwesome,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Incoming DM")
-                        }
+                        Icon(
+                            imageVector = Icons.Outlined.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Day-end DMs")
                     }
                 }
 
@@ -580,7 +574,27 @@ fun ChatDetailScreen(
                         }
                     }
 
-                    items(messages, key = { it.id }) { msg ->
+                    itemsIndexed(messages, key = { _, msg -> msg.id }) { index, msg ->
+                        val previousDay = messages.getOrNull(index - 1)?.dayIndex
+                        if (previousDay != null && previousDay != msg.dayIndex) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, ext.cardBorder)
+                                ) {
+                                    Text(
+                                        text = "Day ${msg.dayIndex}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
                         ChatBubble(
                             text = msg.textContent,
                             isFromUser = msg.isFromUser,

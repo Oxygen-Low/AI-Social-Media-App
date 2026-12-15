@@ -23,7 +23,9 @@ data class AiMemorySnapshot(
     val posts: List<SocialPostEntity>,
     val comments: List<PostCommentEntity>,
     val messages: List<DirectMessageEntity>,
-    val nowMs: Long = System.currentTimeMillis()
+    val nowMs: Long = System.currentTimeMillis(),
+    /** Open simulation day; 0 = derive from the rows' max dayIndex. */
+    val currentDay: Int = 0
 ) {
     fun toMemory(): AiMemory = AiMemory(this)
 }
@@ -47,6 +49,14 @@ data class AiMemoryBudget(
 class AiMemory(private val snapshot: AiMemorySnapshot) {
 
     private val nowMs: Long = snapshot.nowMs
+    private val currentDay: Int = if (snapshot.currentDay > 0) {
+        snapshot.currentDay
+    } else {
+        (snapshot.posts.map { it.dayIndex } +
+            snapshot.historyEntries.map { it.dayIndex } +
+            snapshot.messages.map { it.dayIndex })
+            .maxOrNull()?.coerceAtLeast(1) ?: 1
+    }
     private val user: UserProfileEntity? = snapshot.userProfile
     private val charactersById: Map<String, AiCharacterEntity> =
         snapshot.characters.associateBy { it.id }
@@ -176,7 +186,7 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
         if (historyAscending.isEmpty()) return "(No events or player posts yet.)"
 
         val lines = historyAscending.map { entry ->
-            val age = ageLabel(entry.createdAt)
+            val age = ageLabel(entry.createdAt, entry.dayIndex)
             val type = if (entry.entryType == "EVENT") "EVENT" else "POST"
             val title = when {
                 entry.entryType == "EVENT" -> "\"${oneLine(entry.title).take(100)}\""
@@ -224,7 +234,7 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
         } else {
             val lines = older.map { p ->
                 val tag = p.trendingTag?.let { " #$it" }.orEmpty()
-                "- [${ageLabel(p.createdAt)}] ${authorName(p)}$tag: \"${oneLine(p.textContent).take(130)}\""
+                "- [${ageLabel(p.createdAt, p.dayIndex)}] ${authorName(p)}$tag: \"${oneLine(p.textContent).take(130)}\""
             }
             "\n\nOLDER TIMELINE DIGEST:\n" + fitChronological(lines, remaining, keepFirst = 2)
         }
@@ -235,7 +245,7 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
     private fun renderPostBlock(post: SocialPostEntity): String {
         val tag = post.trendingTag?.let { " #$it" }.orEmpty()
         val comments = commentsByPost[post.id].orEmpty().takeLast(8)
-        val header = "- [${ageLabel(post.createdAt)}] ${authorName(post)}$tag: " +
+        val header = "- [${ageLabel(post.createdAt, post.dayIndex)}] ${authorName(post)}$tag: " +
             "\"${oneLine(post.textContent).take(220)}\" (${post.likeCount} likes, ${comments.size} remembered replies)"
         if (comments.isEmpty()) return header
         val replies = comments.joinToString("\n") { c ->
@@ -260,7 +270,7 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
         }
         val lines = older.map { m ->
             val sender = if (m.isFromUser) "Player" else character.name
-            "- [${ageLabel(m.createdAt)}] $sender: \"${oneLine(m.textContent).take(190)}\""
+            "- [${ageLabel(m.createdAt, m.dayIndex)}] $sender: \"${oneLine(m.textContent).take(190)}\""
         }
         return fitChronological(lines, maxChars, keepFirst = 6)
     }
@@ -352,7 +362,21 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
     private fun oneLine(text: String): String =
         softenDashes(text.replace(Regex("\\s+"), " ").trim())
 
-    private fun ageLabel(thenMs: Long): String {
+    /**
+     * Simulation-day label. The timeline's clock is days, not wall time:
+     * rows know which day they happened on, so memory says "Day 3 ·
+     * yesterday" rather than a real-time age. The wall-clock fallback only
+     * covers rows stamped with a non-positive day (should not happen).
+     */
+    private fun ageLabel(thenMs: Long, dayIndex: Int = 1): String {
+        if (dayIndex >= 1) {
+            val daysAgo = currentDay - dayIndex
+            return when {
+                daysAgo <= 0 -> "Day $dayIndex · today"
+                daysAgo == 1 -> "Day $dayIndex · yesterday"
+                else -> "Day $dayIndex · ${daysAgo}d ago"
+            }
+        }
         val diff = (nowMs - thenMs).coerceAtLeast(0L)
         val minutes = diff / 60_000L
         return when {

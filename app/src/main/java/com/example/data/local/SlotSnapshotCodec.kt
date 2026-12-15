@@ -80,6 +80,7 @@ object SlotSnapshotCodec {
                     put("isRepostedByUser", p.isRepostedByUser)
                     put("trendingTag", p.trendingTag ?: JSONObject.NULL)
                     put("createdAt", p.createdAt)
+                    put("dayIndex", p.dayIndex)
                 }
             )
         }
@@ -98,6 +99,7 @@ object SlotSnapshotCodec {
                     put("authorAvatarPath", cm.authorAvatarPath ?: JSONObject.NULL)
                     put("textContent", cm.textContent)
                     put("createdAt", cm.createdAt)
+                    put("dayIndex", cm.dayIndex)
                 }
             )
         }
@@ -112,6 +114,7 @@ object SlotSnapshotCodec {
                     put("isFromUser", m.isFromUser)
                     put("textContent", m.textContent)
                     put("createdAt", m.createdAt)
+                    put("dayIndex", m.dayIndex)
                 }
             )
         }
@@ -134,6 +137,7 @@ object SlotSnapshotCodec {
                     put("linkedPostId", h.linkedPostId ?: JSONObject.NULL)
                     put("trendingTag", h.trendingTag ?: JSONObject.NULL)
                     put("createdAt", h.createdAt)
+                    put("dayIndex", h.dayIndex)
                 }
             )
         }
@@ -211,7 +215,10 @@ object SlotSnapshotCodec {
                     repostCount = p.optInt("repostCount", 0),
                     isRepostedByUser = p.optBoolean("isRepostedByUser", false),
                     trendingTag = p.optNullableString("trendingTag"),
-                    createdAt = p.optLong("createdAt", System.currentTimeMillis())
+                    createdAt = p.optLong("createdAt", System.currentTimeMillis()),
+                    // Pre-v10 snapshots/backups have no dayIndex; the
+                    // repository backfills real days from createdAt on load.
+                    dayIndex = p.optInt("dayIndex", 1).coerceAtLeast(1)
                 )
             )
         }
@@ -230,7 +237,8 @@ object SlotSnapshotCodec {
                     authorUsername = cm.optString("authorUsername", ""),
                     authorAvatarPath = cm.optNullableString("authorAvatarPath"),
                     textContent = cm.optString("textContent", ""),
-                    createdAt = cm.optLong("createdAt", System.currentTimeMillis())
+                    createdAt = cm.optLong("createdAt", System.currentTimeMillis()),
+                    dayIndex = cm.optInt("dayIndex", 1).coerceAtLeast(1)
                 )
             )
         }
@@ -245,7 +253,8 @@ object SlotSnapshotCodec {
                     characterId = m.getString("characterId"),
                     isFromUser = m.optBoolean("isFromUser", true),
                     textContent = m.optString("textContent", ""),
-                    createdAt = m.optLong("createdAt", System.currentTimeMillis())
+                    createdAt = m.optLong("createdAt", System.currentTimeMillis()),
+                    dayIndex = m.optInt("dayIndex", 1).coerceAtLeast(1)
                 )
             )
         }
@@ -268,7 +277,8 @@ object SlotSnapshotCodec {
                     accountThoughtsJson = h.optString("accountThoughtsJson", "[]"),
                     linkedPostId = h.optNullableString("linkedPostId"),
                     trendingTag = h.optNullableString("trendingTag"),
-                    createdAt = h.optLong("createdAt", System.currentTimeMillis())
+                    createdAt = h.optLong("createdAt", System.currentTimeMillis()),
+                    dayIndex = h.optInt("dayIndex", 1).coerceAtLeast(1)
                 )
             )
         }

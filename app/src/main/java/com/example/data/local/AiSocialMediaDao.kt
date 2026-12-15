@@ -64,6 +64,50 @@ interface AiSocialMediaDao {
     @Query("SELECT * FROM social_posts WHERE id = :postId LIMIT 1")
     suspend fun getPostOnce(postId: String): SocialPostEntity?
 
+    /** Feed window: only posts from [fromDay] onward load until the user
+     *  scrolls far enough to expand the window to earlier days. */
+    @Query("SELECT * FROM social_posts WHERE dayIndex >= :fromDay ORDER BY createdAt DESC")
+    fun observePostsFromDay(fromDay: Int): Flow<List<SocialPostEntity>>
+
+    @Query("SELECT * FROM social_posts WHERE authorId = :authorId AND isUserAuthor = 0 ORDER BY createdAt DESC")
+    fun observePostsByAuthor(authorId: String): Flow<List<SocialPostEntity>>
+
+    @Query("SELECT * FROM social_posts WHERE isUserAuthor = 1 ORDER BY createdAt DESC")
+    fun observeUserPosts(): Flow<List<SocialPostEntity>>
+
+    @Query("SELECT id FROM social_posts")
+    fun observeAllPostIds(): Flow<List<String>>
+
+    @Query(
+        "SELECT COALESCE(MAX(dayIndex), 1) FROM (" +
+            "SELECT dayIndex FROM social_posts UNION ALL SELECT dayIndex FROM history_entries)"
+    )
+    fun observeCurrentDay(): Flow<Int>
+
+    @Query(
+        "SELECT COALESCE(MAX(dayIndex), 1) FROM (" +
+            "SELECT dayIndex FROM social_posts UNION ALL SELECT dayIndex FROM history_entries)"
+    )
+    suspend fun getCurrentDayOnce(): Int
+
+    @Query(
+        "SELECT COALESCE(MIN(dayIndex), 1) FROM (" +
+            "SELECT dayIndex FROM social_posts UNION ALL SELECT dayIndex FROM history_entries)"
+    )
+    fun observeFirstDay(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM social_posts WHERE dayIndex = :day")
+    suspend fun countPostsForDay(day: Int): Int
+
+    @Query("SELECT COUNT(*) FROM history_entries WHERE dayIndex = :day")
+    suspend fun countHistoryForDay(day: Int): Int
+
+    @Query("SELECT COUNT(*) FROM post_comments WHERE dayIndex = :day")
+    suspend fun countCommentsForDay(day: Int): Int
+
+    @Query("SELECT COUNT(*) FROM direct_messages WHERE dayIndex = :day")
+    suspend fun countMessagesForDay(day: Int): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPost(post: SocialPostEntity)
 
@@ -91,6 +135,10 @@ interface AiSocialMediaDao {
 
     @Query("SELECT * FROM post_comments WHERE postId = :postId ORDER BY createdAt ASC")
     fun observeCommentsForPost(postId: String): Flow<List<PostCommentEntity>>
+
+    /** Comments for just the currently loaded feed window's posts. */
+    @Query("SELECT * FROM post_comments WHERE postId IN (:postIds) ORDER BY createdAt ASC")
+    fun observeCommentsForPosts(postIds: List<String>): Flow<List<PostCommentEntity>>
 
     @Query("SELECT * FROM post_comments WHERE postId = :postId ORDER BY createdAt ASC")
     suspend fun getCommentsForPostOnce(postId: String): List<PostCommentEntity>

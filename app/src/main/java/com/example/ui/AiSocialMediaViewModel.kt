@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.SocialAiService
 import com.example.data.AiSocialMediaRepository
+import com.example.data.ProactiveDmOutcome
 import com.example.data.local.AiCharacterEntity
 import com.example.data.local.BackupException
 import com.example.data.local.BackupManager
@@ -30,15 +31,18 @@ import com.example.update.AppUpdateRepository
 import com.example.update.AvailableUpdate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -121,6 +125,7 @@ sealed interface EventModalState {
     ) : EventModalState
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AiSocialMediaViewModel(application: Application) : AndroidViewModel(application) {
     private val database = AiSocialMediaDatabase.getInstance(application)
     private val mediaStore = LocalMediaStore(application)
@@ -151,6 +156,55 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         aiService = aiService,
         backupManager = backupManager
     )
+
+    // Feed window: null = follow the current day (only today loads);
+    // scrolling down expands it one earlier day at a time. Declared before
+    // postsWithDetails, which combines over it.
+    private val _oldestLoadedDay = MutableStateFlow<Int?>(null)
+
+    private val effectiveFromDay: Flow<Int> =
+        combine(repository.currentDay, _oldestLoadedDay) { current, oldest ->
+            oldest ?: current
+        }
+
+    val currentDay: StateFlow<Int> = repository.currentDay.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = 1
+    )
+
+    val oldestLoadedDay: StateFlow<Int> = effectiveFromDay.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = 1
+    )
+
+    val hasOlderDays: StateFlow<Boolean> =
+        combine(effectiveFromDay, repository.firstDay) { fromDay, firstDay ->
+            fromDay > firstDay
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = false
+        )
+
+    /** Every post id (lightweight) for existence checks in History/Profile. */
+    val allPostIds: StateFlow<Set<String>> = repository.allPostIds.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptySet()
+    )
+
+    /** Expands the feed window by one earlier day (scroll-to-load trigger). */
+    fun loadPreviousDay() {
+        val base = _oldestLoadedDay.value ?: currentDay.value
+        if (base > 1) _oldestLoadedDay.value = base - 1
+    }
+
+    private fun resetFeedWindow() {
+        _oldestLoadedDay.value = null
+        _selectedTag.value = null
+    }
 
     val globalSettings: StateFlow<com.example.data.local.GlobalSettings> = repository.globalSettings.stateIn(
         scope = viewModelScope,
@@ -206,15 +260,15 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         initialValue = emptyList()
     )
 
-    val postsWithDetails: StateFlow<List<PostWithDetails>> = combine(
-        repository.posts,
-        repository.characters,
-        repository.userProfile,
-        repository.allComments
-    ) { posts, chars, user, comments ->
+    private fun buildPostWithDetails(
+        posts: List<SocialPostEntity>,
+        chars: List<AiCharacterEntity>,
+        user: UserProfileEntity?,
+        comments: List<PostCommentEntity>
+    ): List<PostWithDetails> {
         val charMap = chars.associateBy { it.id }
         val commentsByPost = comments.groupBy { it.postId }
-        posts.map { post ->
+        return posts.map { post ->
             if (post.isUserAuthor) {
                 PostWithDetails(
                     post = post,
@@ -236,11 +290,30 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 )
             }
         }
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = emptyList()
-    )
+    }
+
+    /**
+     * Feed posts, windowed by day: only days from [effectiveFromDay] onward
+     * are queried (and their comments), so posts older than the loaded
+     * window never enter memory until the user scrolls them in.
+     */
+    val postsWithDetails: StateFlow<List<PostWithDetails>> =
+        effectiveFromDay.flatMapLatest { fromDay ->
+            combine(
+                repository.observePostsFromDay(fromDay).flatMapLatest { posts ->
+                    repository.observeCommentsForPosts(posts.map { it.id })
+                        .map { comments -> posts to comments }
+                },
+                repository.characters,
+                repository.userProfile
+            ) { (posts, comments), chars, user ->
+                buildPostWithDetails(posts, chars, user, comments)
+            }
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
 
     val conversations: StateFlow<List<ConversationPreview>> = combine(
         repository.characters,
@@ -336,7 +409,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     val unreadDmCharacterIds: StateFlow<Set<String>> = _unreadDmCharacterIds.asStateFlow()
 
     private val _activeChatCharacterId = MutableStateFlow<String?>(null)
-    private var lastAutoProactiveAtMs: Long = 0L
 
     private var bannerAutoHideJob: Job? = null
 
@@ -417,6 +489,25 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         viewModelScope.launch {
             repository.internalBackupsRevision.collect { refreshInternalBackupInfo() }
         }
+        // Day-end proactive DMs arrive from the repository's background
+        // day-end roll; surface them like the old mid-day ones did.
+        viewModelScope.launch {
+            repository.proactiveDmEvents.collect { outcome ->
+                handleProactiveDmOutcome(outcome)
+            }
+        }
+    }
+
+    private fun handleProactiveDmOutcome(outcome: ProactiveDmOutcome) {
+        if (_activeChatCharacterId.value != outcome.character.id) {
+            _unreadDmCharacterIds.value =
+                _unreadDmCharacterIds.value + outcome.character.id
+            showDmBanner(
+                characterId = outcome.character.id,
+                characterName = outcome.character.name,
+                messageText = outcome.message.textContent
+            )
+        }
     }
 
     fun clearMenuStatusMessage() {
@@ -442,7 +533,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                     }
                 }
                 val loaded = repository.loadSlot(slotId)
-                _selectedTag.value = null
+                resetFeedWindow()
                 _menuStatusMessage.value = "Loaded ${loaded.title}"
                 onLoaded()
             } catch (e: Exception) {
@@ -462,7 +553,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     ) {
         viewModelScope.launch {
             val slot = repository.startFreshInSlot(slotId, title, notes, universeDescription, mode)
-            _selectedTag.value = null
+            resetFeedWindow()
             _menuStatusMessage.value = "Started ${slot.title}"
             onReady()
         }
@@ -477,7 +568,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     ) {
         viewModelScope.launch {
             val slot = repository.createNewSlot(title, notes, universeDescription, mode)
-            _selectedTag.value = null
+            resetFeedWindow()
             _menuStatusMessage.value = "Created & loaded ${slot.title}"
             onCreated()
         }
@@ -531,7 +622,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 val outcome = repository.resetCurrentTimeline()
                 // Drop in-memory views of the wiped timeline (none of these
                 // are persisted, so they would otherwise linger as ghosts).
-                _selectedTag.value = null
+                resetFeedWindow()
                 _unreadDmCharacterIds.value = emptySet()
                 _streamingDmText.value = null
                 _eventModalState.value = EventModalState.Closed
@@ -565,6 +656,39 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     fun observeComments(postId: String) = repository.observeCommentsForPost(postId)
 
     fun observeMessages(characterId: String) = repository.observeMessagesForCharacter(characterId)
+
+    /** Single post for the thread screen, independent of the feed window. */
+    fun observePostWithDetails(postId: String): Flow<PostWithDetails?> =
+        combine(
+            repository.observePost(postId),
+            repository.characters,
+            repository.userProfile,
+            repository.observeCommentsForPost(postId)
+        ) { post, chars, user, comments ->
+            post?.let { buildPostWithDetails(listOf(it), chars, user, comments).firstOrNull() }
+        }
+
+    /** The player's own posts (Profile), independent of the feed window. */
+    fun observeUserPosts(): Flow<List<PostWithDetails>> =
+        combine(
+            repository.observeUserPosts(),
+            repository.characters,
+            repository.userProfile,
+            repository.allComments
+        ) { posts, chars, user, comments ->
+            buildPostWithDetails(posts, chars, user, comments)
+        }
+
+    /** One character's posts (Character detail), independent of the feed window. */
+    fun observePostsByAuthor(authorId: String): Flow<List<PostWithDetails>> =
+        combine(
+            repository.observePostsByAuthor(authorId),
+            repository.characters,
+            repository.userProfile,
+            repository.allComments
+        ) { posts, chars, user, comments ->
+            buildPostWithDetails(posts, chars, user, comments)
+        }
 
     fun setTheme(option: AppThemeOption) {
         viewModelScope.launch {
@@ -1029,11 +1153,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             try {
                 repository.simulateFeedPulse()
                 _feedTaskState.value = AiTaskState.Idle
-                maybeScheduleAutoProactiveDm(
-                    triggerContext = "The timeline just pulsed with new posts and buzz",
-                    probability = 0.55f,
-                    initialDelayMs = 1_200L
-                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1093,11 +1212,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                     badgeLabel = "Post Impact",
                     previewText = outcome.bannerPreview,
                     isEvent = false
-                )
-                maybeScheduleAutoProactiveDm(
-                    triggerContext = "Player just published a post: \"${text.take(120)}\"",
-                    probability = 0.65f,
-                    initialDelayMs = 5_000L
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1197,11 +1311,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                     badgeLabel = "Event Resolved",
                     previewText = resolved.shortPopupSummary,
                     isEvent = true
-                )
-                maybeScheduleAutoProactiveDm(
-                    triggerContext = "Player just resolved event \"${current.draft.title}\"",
-                    probability = 0.70f,
-                    initialDelayMs = 5_000L
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1318,84 +1427,9 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         _proactiveDmError.value = null
     }
 
-    fun onFeedEntered() {
-        maybeScheduleAutoProactiveDm(
-            triggerContext = "Player opened the timeline to check what's new",
-            probability = 0.40f,
-            initialDelayMs = 2_500L
-        )
-    }
-
-    fun triggerProactiveDmNow() {
-        if (_proactiveDmLoading.value) return
-        _proactiveDmLoading.value = true
-        _proactiveDmError.value = null
-        viewModelScope.launch {
-            try {
-                val outcome = repository.triggerProactiveDm(
-                    triggerContext = "Player opened Messages — an account decides to message them first",
-                    force = true
-                )
-                if (outcome != null) {
-                    lastAutoProactiveAtMs = System.currentTimeMillis()
-                    if (_activeChatCharacterId.value != outcome.character.id) {
-                        _unreadDmCharacterIds.value = _unreadDmCharacterIds.value + outcome.character.id
-                        showDmBanner(
-                            characterId = outcome.character.id,
-                            characterName = outcome.character.name,
-                            messageText = outcome.message.textContent
-                        )
-                    }
-                } else {
-                    _proactiveDmError.value = "Create a custom character first to receive proactive DMs."
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Manual proactive DM failed", e)
-                _proactiveDmError.value = e.localizedMessage ?: "Couldn't generate an incoming DM right now."
-            } finally {
-                _proactiveDmLoading.value = false
-            }
-        }
-    }
-
-    private fun maybeScheduleAutoProactiveDm(
-        triggerContext: String,
-        probability: Float,
-        initialDelayMs: Long = 0L
-    ) {
-        if (!globalSettings.value.proactiveDmsEnabled) return
-        val now = System.currentTimeMillis()
-        if (now - lastAutoProactiveAtMs < 35_000L) return
-        if (kotlin.random.Random.nextFloat() >= probability) return
-        lastAutoProactiveAtMs = now
-
-        viewModelScope.launch {
-            try {
-                if (initialDelayMs > 0L) delay(initialDelayMs)
-                val outcome = repository.triggerProactiveDm(
-                    triggerContext = triggerContext,
-                    force = false
-                )
-                if (outcome != null) {
-                    lastAutoProactiveAtMs = System.currentTimeMillis()
-                    if (_activeChatCharacterId.value != outcome.character.id) {
-                        _unreadDmCharacterIds.value = _unreadDmCharacterIds.value + outcome.character.id
-                        showDmBanner(
-                            characterId = outcome.character.id,
-                            characterName = outcome.character.name,
-                            messageText = outcome.message.textContent
-                        )
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Background proactive DM skipped", e)
-            }
-        }
-    }
+    // Proactive DMs no longer fire mid-day: the repository rolls for one
+    // only when a day ends (a Pulse, post, or event opens the next day),
+    // and delivers it via proactiveDmEvents (handled in init).
 
     fun sendCommentReply(postId: String, replyText: String) {
         if (replyText.isBlank() || _threadTaskState.value is AiTaskState.Loading) return
@@ -1404,11 +1438,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             try {
                 repository.sendCommentAndGenerateReply(postId, replyText)
                 _threadTaskState.value = AiTaskState.Idle
-                maybeScheduleAutoProactiveDm(
-                    triggerContext = "Player replied in a comment thread: \"${replyText.take(100)}\"",
-                    probability = 0.45f,
-                    initialDelayMs = 2_000L
-                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -6,6 +6,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -57,6 +59,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,7 +83,9 @@ import com.example.data.local.GenerationProgress
 import com.example.data.local.UserProfileEntity
 import com.example.ui.AiTaskState
 import com.example.ui.PostWithDetails
+import com.example.ui.components.DayHeader
 import com.example.ui.components.GenerationProgressCard
+import com.example.ui.components.daySubtitle
 import com.example.ui.components.MentionSuggestionsCard
 import com.example.ui.components.AiSocialMediaAvatar
 import com.example.ui.components.SocialPostCard
@@ -88,7 +94,7 @@ import com.example.ui.components.extractActiveMentionQuery
 import com.example.ui.components.insertMentionIntoValue
 import com.example.ui.theme.LocalAiSocialMediaColors
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun FeedScreen(
     userProfile: UserProfileEntity?,
@@ -118,6 +124,10 @@ fun FeedScreen(
     onRetryPostImage: (String) -> Unit,
     onDeletePost: (String) -> Unit,
     onPublishPost: (String, Uri?, String?, () -> Unit) -> Unit,
+    currentDay: Int = 1,
+    hasOlderDays: Boolean = false,
+    oldestLoadedDay: Int = 1,
+    onLoadOlderDay: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val ext = LocalAiSocialMediaColors.current
@@ -142,6 +152,31 @@ fun FeedScreen(
     val filteredPosts = remember(posts, selectedTag) {
         if (selectedTag == null) posts
         else posts.filter { it.post.trendingTag.equals(selectedTag, ignoreCase = true) }
+    }
+
+    // Posts arrive newest-first; group them under their simulation day.
+    val groupedPosts = remember(filteredPosts) {
+        filteredPosts.groupBy { it.post.dayIndex }
+            .toSortedMap(compareByDescending { it })
+    }
+
+    val listState = rememberLazyListState()
+    // Scrolling near the bottom of what is loaded pulls in the next older
+    // day (one at a time). Requires actual scrolling so a short feed does
+    // not eagerly load the whole history.
+    val shouldLoadOlderDay by remember(listState, hasOlderDays, oldestLoadedDay) {
+        derivedStateOf {
+            if (!hasOlderDays || listState.firstVisibleItemIndex == 0) {
+                false
+            } else {
+                val info = listState.layoutInfo
+                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                lastVisible >= info.totalItemsCount - 4
+            }
+        }
+    }
+    LaunchedEffect(shouldLoadOlderDay, oldestLoadedDay) {
+        if (shouldLoadOlderDay) onLoadOlderDay()
     }
 
     Scaffold(
@@ -220,7 +255,7 @@ fun FeedScreen(
                                     append(activeSlotTitle)
                                     append(" · ")
                                 }
-                                append("${topBarCast.size} AI voices")
+                                append("${topBarCast.size} AI voices · Day $currentDay")
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -335,6 +370,7 @@ fun FeedScreen(
                 }
 
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     // Clear the stacked event + post circular buttons.
                     contentPadding = PaddingValues(bottom = 160.dp),
@@ -539,26 +575,63 @@ fun FeedScreen(
                             }
                         }
                     } else {
-                        items(filteredPosts, key = { it.post.id }) { item ->
-                            SocialPostCard(
-                                item = item,
-                                onCardClick = { onOpenPost(item.post.id) },
-                                onAuthorClick = {
-                                    if (item.post.isUserAuthor) onOpenProfile()
-                                    else onOpenCharacter(item.post.authorId)
-                                },
-                                onLikeClick = { onLikePost(item.post.id) },
-                                onRepostClick = { onRepost(item.post.id) },
-                                onRetryImageClick = { onRetryPostImage(item.post.id) },
-                                onDeleteClick = if (item.post.isUserAuthor) {
-                                    { onDeletePost(item.post.id) }
-                                } else null,
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                                showTrendingTags = showTrendingTags,
-                                imageQueuePosition = imageQueuePositions[item.post.id],
-                                knownHandles = knownHandles,
-                                onMentionClick = onMentionClick
-                            )
+                        groupedPosts.forEach { (day, dayPosts) ->
+                            stickyHeader(key = "day_header_$day") {
+                                DayHeader(
+                                    dayIndex = day,
+                                    subtitle = daySubtitle(
+                                        dayIndex = day,
+                                        earliestMs = dayPosts.minOf { it.post.createdAt },
+                                        currentDay = currentDay
+                                    ),
+                                    itemCount = dayPosts.size,
+                                    countLabel = "posts",
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
+                            items(dayPosts, key = { it.post.id }) { item ->
+                                SocialPostCard(
+                                    item = item,
+                                    onCardClick = { onOpenPost(item.post.id) },
+                                    onAuthorClick = {
+                                        if (item.post.isUserAuthor) onOpenProfile()
+                                        else onOpenCharacter(item.post.authorId)
+                                    },
+                                    onLikeClick = { onLikePost(item.post.id) },
+                                    onRepostClick = { onRepost(item.post.id) },
+                                    onRetryImageClick = { onRetryPostImage(item.post.id) },
+                                    onDeleteClick = if (item.post.isUserAuthor) {
+                                        { onDeletePost(item.post.id) }
+                                    } else null,
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    showTrendingTags = showTrendingTags,
+                                    imageQueuePosition = imageQueuePositions[item.post.id],
+                                    knownHandles = knownHandles,
+                                    onMentionClick = onMentionClick
+                                )
+                            }
+                        }
+                    }
+
+                    if (hasOlderDays) {
+                        item(key = "load_older_day") {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, ext.cardBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp)
+                                    .clickable { onLoadOlderDay() }
+                                    .testTag("feed_load_older_day")
+                            ) {
+                                Text(
+                                    text = "Load Day ${oldestLoadedDay - 1}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                                )
+                            }
                         }
                     }
                 }

@@ -41,8 +41,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -50,6 +54,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.OutputStream
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 import kotlin.random.Random
 
@@ -97,7 +104,8 @@ class AiSocialMediaRepository(
     private val mediaStore: LocalMediaStore,
     private val preferences: PreferencesRepository,
     private val aiService: SocialAiService,
-    private val backupManager: com.example.data.local.BackupManager
+    private val backupManager: com.example.data.local.BackupManager,
+    private val proactiveDmDayEndProbability: Float = 0.5f
 ) {
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -109,6 +117,190 @@ class AiSocialMediaRepository(
      * race a rename/delete with a stale slot row.
      */
     private val slotSaveMutex = Mutex()
+
+    // --- Simulation days -----------------------------------------------------
+    // A "day" is one top-level generation action: a feed Pulse batch, a user
+    // post (+ its reactions), or a resolved event. Comments, likes and DM
+    // replies do not advance the day; they stamp the currently open one.
+    // currentDay is derived from the rows (MAX(dayIndex)); lastAssignedDay
+    // only guards two actions racing to open the same next day before either
+    // has inserted its rows. It is invalidated whenever the live workspace
+    // is replaced (slot load/fresh/restore/reset/backfill).
+    private val dayLock = Any()
+    private var lastAssignedDay: Int? = null
+
+    private val _proactiveDmEvents =
+        MutableSharedFlow<ProactiveDmOutcome>(extraBufferCapacity = 1)
+
+    /** Proactive DMs generated at day-end in the background (see endOfDay). */
+    val proactiveDmEvents: SharedFlow<ProactiveDmOutcome> = _proactiveDmEvents
+
+    private fun invalidateDayCache() {
+        synchronized(dayLock) { lastAssignedDay = null }
+    }
+
+    /** The day new top-level content belongs to: opens the next day and
+     *  schedules the previous day's proactive-DM roll in the background. */
+    private suspend fun beginNewDay(): Int {
+        val daoCurrentDay = dao.getCurrentDayOnce()
+        val assigned = synchronized(dayLock) { lastAssignedDay }
+        if (daoCurrentDay <= 1 && assigned == null) {
+            // Nothing has happened yet (blank timeline): the first action
+            // is Day 1 itself, and there is no previous day to end.
+            val hasDayOneActivity = dao.countPostsForDay(1) +
+                dao.countHistoryForDay(1) > 0
+            if (!hasDayOneActivity) {
+                synchronized(dayLock) { lastAssignedDay = 1 }
+                return 1
+            }
+        }
+        val endedSlotId = preferences.activeSlotId.first()
+        val (newDay, endedDay) = synchronized(dayLock) {
+            val next = maxOf(daoCurrentDay, lastAssignedDay ?: 0) + 1
+            lastAssignedDay = next
+            next to (next - 1)
+        }
+        backgroundScope.launch {
+            try {
+                endOfDay(endedDay, endedSlotId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Day-end proactive DM skipped for day=$endedDay", e)
+            }
+        }
+        return newDay
+    }
+
+    /** Day that non-top-level activity (comments, DM replies) stamps now. */
+    private suspend fun currentDayForStamping(): Int {
+        val daoCurrentDay = dao.getCurrentDayOnce()
+        return synchronized(dayLock) {
+            maxOf(daoCurrentDay, lastAssignedDay ?: 0, 1)
+        }
+    }
+
+    /**
+     * The one moment proactive DMs may fire: a day has just ended because a
+     * new top-level action opened the next one. At most one roll per ended
+     * day, only when that day actually had activity, and only into the save
+     * slot that was active when the day ended.
+     */
+    private suspend fun endOfDay(
+        endedDay: Int,
+        expectedActiveSlotId: String?
+    ): ProactiveDmOutcome? {
+        if (endedDay < 1) return null
+        if (!preferences.globalSettings.first().proactiveDmsEnabled) return null
+        if (Random.nextFloat() >= proactiveDmDayEndProbability) return null
+        val activity = dao.countPostsForDay(endedDay) +
+            dao.countHistoryForDay(endedDay) +
+            dao.countCommentsForDay(endedDay) +
+            dao.countMessagesForDay(endedDay)
+        if (activity == 0) return null
+        val outcome = triggerProactiveDm(
+            triggerContext = buildDayEndContext(endedDay),
+            force = true,
+            dayIndex = endedDay,
+            expectedActiveSlotId = expectedActiveSlotId
+        )
+        if (outcome != null) _proactiveDmEvents.tryEmit(outcome)
+        return outcome
+    }
+
+    private suspend fun buildDayEndContext(endedDay: Int): String {
+        val dayPosts = dao.getAllPostsOnce()
+            .filter { it.dayIndex == endedDay }
+            .sortedBy { it.createdAt }
+            .take(6)
+        val dayHistory = dao.getAllHistoryEntriesOnce()
+            .filter { it.dayIndex == endedDay }
+            .sortedBy { it.createdAt }
+            .take(4)
+        return buildString {
+            append("Day $endedDay just ended in this universe.")
+            if (dayPosts.isNotEmpty()) {
+                append(" Posts made today: ")
+                append(dayPosts.joinToString(" | ") {
+                    "\"${it.textContent.replace(Regex("\\s+"), " ").take(140)}\""
+                })
+                append(".")
+            }
+            if (dayHistory.isNotEmpty()) {
+                append(" Events/outcomes today: ")
+                append(dayHistory.joinToString(" | ") {
+                    "\"${it.title}\" (${it.impactSummary.take(120)})"
+                })
+                append(".")
+            }
+            append(
+                " Someone with a real reason to follow up on today messages " +
+                    "the player first as the new day begins."
+            )
+        }
+    }
+
+    /**
+     * One-time (idempotent) backfill for pre-v10 rows, which were all
+     * stamped day 1 by the migration or decoded from old snapshot/backup
+     * JSON: when the top-level timeline spans more than one real calendar
+     * date, assign Day 1, 2, … by ascending date. Comments inherit their
+     * post's day; DMs take the latest top-level day on or before their date.
+     * No-op once any day > 1 exists.
+     */
+    private suspend fun backfillLegacyDayIndices() {
+        val posts = dao.getAllPostsOnce()
+        val history = dao.getAllHistoryEntriesOnce()
+        val topLevelTimes = posts.map { it.createdAt } +
+            history.filter { it.entryType != HistoryEntryType.USER_POST.name }
+                .map { it.createdAt }
+        if (topLevelTimes.isEmpty()) return
+        val maxDay = (posts.map { it.dayIndex } + history.map { it.dayIndex })
+            .maxOrNull() ?: 1
+        if (maxDay > 1) return
+
+        val zone = ZoneId.systemDefault()
+        fun dateOf(ms: Long): LocalDate =
+            Instant.ofEpochMilli(ms).atZone(zone).toLocalDate()
+
+        val distinctDates = topLevelTimes.map(::dateOf).distinct().sorted()
+        if (distinctDates.size <= 1) return
+        val dayByDate = distinctDates.mapIndexed { index, date -> date to (index + 1) }.toMap()
+        fun floorDayFor(date: LocalDate): Int =
+            dayByDate.entries.lastOrNull { it.key <= date }?.value ?: 1
+
+        val postDayById = posts.associate { it.id to (dayByDate[dateOf(it.createdAt)] ?: 1) }
+        val updatedPosts = posts.mapNotNull { post ->
+            val day = postDayById.getValue(post.id)
+            if (day == post.dayIndex) null else post.copy(dayIndex = day)
+        }
+        val updatedHistory = history.mapNotNull { entry ->
+            val day = if (entry.entryType == HistoryEntryType.USER_POST.name) {
+                entry.linkedPostId?.let { postDayById[it] }
+                    ?: floorDayFor(dateOf(entry.createdAt))
+            } else {
+                dayByDate[dateOf(entry.createdAt)] ?: floorDayFor(dateOf(entry.createdAt))
+            }
+            if (day == entry.dayIndex) null else entry.copy(dayIndex = day)
+        }
+        val updatedComments = dao.getAllCommentsOnce().mapNotNull { comment ->
+            val day = postDayById[comment.postId] ?: floorDayFor(dateOf(comment.createdAt))
+            if (day == comment.dayIndex) null else comment.copy(dayIndex = day)
+        }
+        val updatedMessages = dao.getAllMessagesOnce().mapNotNull { message ->
+            val day = floorDayFor(dateOf(message.createdAt))
+            if (day == message.dayIndex) null else message.copy(dayIndex = day)
+        }
+        if (updatedPosts.isNotEmpty()) dao.upsertPosts(updatedPosts)
+        if (updatedHistory.isNotEmpty()) dao.upsertHistoryEntries(updatedHistory)
+        if (updatedComments.isNotEmpty()) dao.upsertComments(updatedComments)
+        if (updatedMessages.isNotEmpty()) dao.upsertMessages(updatedMessages)
+        if (updatedPosts.isNotEmpty() || updatedHistory.isNotEmpty() ||
+            updatedComments.isNotEmpty() || updatedMessages.isNotEmpty()
+        ) {
+            invalidateDayCache()
+        }
+    }
 
     // --- Generation progress + background image queue -------------------------
     // Text generation drives the loading card; once it finishes the card goes
@@ -190,6 +382,9 @@ class AiSocialMediaRepository(
     val posts: Flow<List<SocialPostEntity>> = dao.observeAllPosts()
     val allComments: Flow<List<PostCommentEntity>> = dao.observeAllComments()
     val allMessages: Flow<List<DirectMessageEntity>> = dao.observeAllMessages()
+    val currentDay: Flow<Int> = dao.observeCurrentDay()
+    val firstDay: Flow<Int> = dao.observeFirstDay()
+    val allPostIds: Flow<Set<String>> = dao.observeAllPostIds().map { it.toSet() }
     val historyEntries: Flow<List<HistoryEntryEntity>> = dao.observeAllHistoryEntries()
     val saveSlots: Flow<List<SaveSlotEntity>> = dao.observeAllSaveSlots()
     val globalSettings: Flow<GlobalSettings> = preferences.globalSettings
@@ -209,9 +404,25 @@ class AiSocialMediaRepository(
     fun observeMessagesForCharacter(characterId: String): Flow<List<DirectMessageEntity>> =
         dao.observeMessagesForCharacter(characterId)
 
+    /** Feed window: posts from [fromDay] onward (older days load on scroll). */
+    fun observePostsFromDay(fromDay: Int): Flow<List<SocialPostEntity>> =
+        dao.observePostsFromDay(fromDay)
+
+    fun observeCommentsForPosts(postIds: List<String>): Flow<List<PostCommentEntity>> =
+        if (postIds.isEmpty()) flowOf(emptyList())
+        else dao.observeCommentsForPosts(postIds)
+
+    fun observePostsByAuthor(authorId: String): Flow<List<SocialPostEntity>> =
+        dao.observePostsByAuthor(authorId)
+
+    fun observeUserPosts(): Flow<List<SocialPostEntity>> = dao.observeUserPosts()
+
     suspend fun ensureSeeded() {
         slotSaveMutex.withLock {
             SeedInitializer.ensureSeeded(dao, mediaStore, preferences)
+            // First launch after the v10 migration (or a fresh install):
+            // spread pre-day rows stamped 1 across their real calendar days.
+            backfillLegacyDayIndices()
         }
     }
 
@@ -260,7 +471,12 @@ class AiSocialMediaRepository(
         // Hold the slot lock across the whole restore so a concurrent
         // autosave cannot snapshot the restored workspace into the
         // pre-restore active slot (see slotSaveMutex).
-        slotSaveMutex.withLock { backupManager.restoreFromFile(file) }
+        slotSaveMutex.withLock {
+            backupManager.restoreFromFile(file)
+            invalidateDayCache()
+            // Backups predating simulation days decode every row as Day 1.
+            backfillLegacyDayIndices()
+        }
     }
 
     /** Weekly background safety backup when none is recent. */
@@ -594,6 +810,9 @@ class AiSocialMediaRepository(
             }
             val snapshot = SlotSnapshotCodec.decode(slot.snapshotJson)
             dao.replaceWorkspace(snapshot)
+            invalidateDayCache()
+            // Old-format slot snapshots carry no dayIndex (all Day 1).
+            backfillLegacyDayIndices()
             // Themes and preferences are global settings—never overwrite activeTheme on load.
             preferences.setActiveSlotId(slotId)
             slot
@@ -650,6 +869,7 @@ class AiSocialMediaRepository(
             }
 
             dao.replaceWorkspace(snapshot)
+            invalidateDayCache()
             val now = System.currentTimeMillis()
             val updated = existing.copy(
                 title = title.trim().ifBlank { "Timeline ${existing.slotNumber}" },
@@ -809,6 +1029,7 @@ class AiSocialMediaRepository(
                 themeName = preferences.activeTheme.first().name
             )
             dao.replaceWorkspace(snapshot)
+            invalidateDayCache()
 
             // Write the reset workspace into the active slot directly: the
             // autosave helper would try to take slotSaveMutex again. No
@@ -1072,6 +1293,16 @@ class AiSocialMediaRepository(
         }
 
         if (createdPosts.isNotEmpty()) {
+            // The whole batch is one new simulation day; opening it ends
+            // the previous day (which may roll a proactive DM in the
+            // background, reacting to the ended day's content).
+            val newDay = beginNewDay()
+            for (index in createdPosts.indices) {
+                createdPosts[index] = createdPosts[index].copy(dayIndex = newDay)
+            }
+            for (index in createdComments.indices) {
+                createdComments[index] = createdComments[index].copy(dayIndex = newDay)
+            }
             dao.upsertPosts(createdPosts)
         }
         if (createdComments.isNotEmpty()) {
@@ -1218,7 +1449,9 @@ class AiSocialMediaRepository(
                     authorUsername = commenter.username,
                     authorAvatarPath = commenter.avatarPath,
                     textContent = cDraft.textContent,
-                    createdAt = now + (idx + 1) * 500L
+                    createdAt = now + (idx + 1) * 500L,
+                    // Top-up reactions belong to the post's own day.
+                    dayIndex = freshPost.dayIndex
                 )
             }
             if (newComments.isNotEmpty()) {
@@ -1299,6 +1532,8 @@ class AiSocialMediaRepository(
         val postId = "post_${UUID.randomUUID().toString().take(10)}"
         val cleanText = textContent.trim()
         val cleanTag = trendingTag?.trim()?.removePrefix("#")?.takeIf { it.isNotBlank() }
+        // Publishing opens a new simulation day (ending the previous one).
+        val newDay = beginNewDay()
         val post = SocialPostEntity(
             id = postId,
             authorId = "user",
@@ -1307,7 +1542,8 @@ class AiSocialMediaRepository(
             imagePath = savedImagePath,
             imageStatus = if (savedImagePath != null) ImageStatus.READY.name else ImageStatus.NONE.name,
             trendingTag = cleanTag,
-            createdAt = System.currentTimeMillis()
+            createdAt = System.currentTimeMillis(),
+            dayIndex = newDay
         )
         dao.upsertPost(post)
         // Persist the post itself before gathering AI reactions, so it
@@ -1359,7 +1595,8 @@ class AiSocialMediaRepository(
                     authorUsername = author.username,
                     authorAvatarPath = author.avatarPath,
                     textContent = draft.textContent,
-                    createdAt = now + idx * 900L
+                    createdAt = now + idx * 900L,
+                    dayIndex = newDay
                 )
             }
             if (commentEntities.isNotEmpty()) {
@@ -1397,7 +1634,8 @@ class AiSocialMediaRepository(
                         authorUsername = author.username,
                         authorAvatarPath = author.avatarPath,
                         textContent = draft.textContent,
-                        createdAt = System.currentTimeMillis() + (idx + 1) * 500L
+                        createdAt = System.currentTimeMillis() + (idx + 1) * 500L,
+                        dayIndex = newDay
                     )
                 }
                 if (extraEntities.isNotEmpty()) {
@@ -1438,7 +1676,8 @@ class AiSocialMediaRepository(
             accountThoughtsJson = HistoryJsonCodec.encodeThoughts(resolvedThoughts),
             linkedPostId = postId,
             trendingTag = cleanTag,
-            createdAt = post.createdAt
+            createdAt = post.createdAt,
+            dayIndex = newDay
         )
         dao.upsertHistoryEntry(historyEntry)
 
@@ -1549,7 +1788,10 @@ class AiSocialMediaRepository(
             accountThoughtsJson = HistoryJsonCodec.encodeThoughts(resolvedThoughts),
             linkedPostId = null,
             trendingTag = null,
-            createdAt = existing?.createdAt ?: System.currentTimeMillis()
+            createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+            // A fresh resolution opens a new day; regenerating an old
+            // entry's responses keeps the day it originally happened on.
+            dayIndex = existing?.dayIndex ?: beginNewDay()
         )
         dao.upsertHistoryEntry(entry)
 
@@ -1647,6 +1889,8 @@ class AiSocialMediaRepository(
         val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
         val post = dao.getPostOnce(postId) ?: return
         val now = System.currentTimeMillis()
+        // Commenting does not advance the day; it stamps the open one.
+        val stampDay = currentDayForStamping()
         val userComment = PostCommentEntity(
             id = "cmt_${UUID.randomUUID().toString().take(10)}",
             postId = postId,
@@ -1656,7 +1900,8 @@ class AiSocialMediaRepository(
             authorUsername = user.username,
             authorAvatarPath = user.avatarPath,
             textContent = replyText.trim(),
-            createdAt = now
+            createdAt = now,
+            dayIndex = stampDay
         )
         dao.upsertComment(userComment)
         // Save the user's comment before the AI reply is generated, so it
@@ -1698,7 +1943,8 @@ class AiSocialMediaRepository(
                 authorUsername = author.username,
                 authorAvatarPath = author.avatarPath,
                 textContent = draft.textContent,
-                createdAt = System.currentTimeMillis() + (idx + 1) * 700L
+                createdAt = System.currentTimeMillis() + (idx + 1) * 700L,
+                dayIndex = stampDay
             )
         }
         if (aiEntities.isNotEmpty()) {
@@ -1723,12 +1969,15 @@ class AiSocialMediaRepository(
         if (cleanText.isBlank()) return
 
         val recentBefore = dao.getMessagesForCharacterOnce(characterId)
+        // Chatting does not advance the day; it stamps the open one.
+        val stampDay = currentDayForStamping()
         val userMsg = DirectMessageEntity(
             id = "dm_${UUID.randomUUID().toString().take(10)}",
             characterId = characterId,
             isFromUser = true,
             textContent = cleanText,
-            createdAt = System.currentTimeMillis()
+            createdAt = System.currentTimeMillis(),
+            dayIndex = stampDay
         )
         dao.upsertMessage(userMsg)
         // Save the outgoing DM before streaming the reply, so it reaches
@@ -1752,7 +2001,8 @@ class AiSocialMediaRepository(
                 characterId = characterId,
                 isFromUser = false,
                 textContent = reply,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                dayIndex = stampDay
             )
         )
         autosaveCurrentToActiveSlot()
@@ -1760,10 +2010,17 @@ class AiSocialMediaRepository(
 
     suspend fun triggerProactiveDm(
         triggerContext: String,
-        force: Boolean = false
+        force: Boolean = false,
+        dayIndex: Int? = null,
+        expectedActiveSlotId: String? = null
     ): ProactiveDmOutcome? {
         val settings = preferences.globalSettings.first()
         if (!force && !settings.proactiveDmsEnabled) return null
+        if (expectedActiveSlotId != null &&
+            preferences.activeSlotId.first() != expectedActiveSlotId
+        ) {
+            return null
+        }
 
         val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
         val allCharacters = dao.getAllCharactersOnce()
@@ -1781,13 +2038,21 @@ class AiSocialMediaRepository(
             triggerContext = triggerContext
         )
 
+        // The slot may have switched while the model was generating; a
+        // day-end DM belongs to the slot whose day ended, nowhere else.
+        if (expectedActiveSlotId != null &&
+            preferences.activeSlotId.first() != expectedActiveSlotId
+        ) {
+            return null
+        }
         val sender = candidates.find { it.id == draft.characterId } ?: candidates.first()
         val msg = DirectMessageEntity(
             id = "dm_${UUID.randomUUID().toString().take(10)}",
             characterId = sender.id,
             isFromUser = false,
             textContent = draft.messageText,
-            createdAt = System.currentTimeMillis()
+            createdAt = System.currentTimeMillis(),
+            dayIndex = dayIndex ?: currentDayForStamping()
         )
         dao.upsertMessage(msg)
         // Proactive DMs arrive in the background (often while the user is
@@ -1807,7 +2072,8 @@ class AiSocialMediaRepository(
         historyEntries = dao.getAllHistoryEntriesOnce(),
         posts = dao.getAllPostsOnce(),
         comments = dao.getAllCommentsOnce(),
-        messages = dao.getAllMessagesOnce()
+        messages = dao.getAllMessagesOnce(),
+        currentDay = dao.getCurrentDayOnce()
     ).toMemory()
 
     private fun sanitizeUsername(input: String): String {

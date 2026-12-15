@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  * 3. exportSchema=true writes app/schemas/.../<new>.json at build time —
  *    commit it, and cover the hop in DatabaseMigrationTest.
  */
-const val CURRENT_DB_VERSION = 9
+const val CURRENT_DB_VERSION = 10
 
 /** v9 CREATE TABLE statements, exactly as Room generates them (must match
  *  AiSocialMediaDatabase_Impl or Room rejects the migrated schema). Only
@@ -39,6 +39,17 @@ private val CREATE_SAVE_SLOTS_V8 =
     "CREATE TABLE IF NOT EXISTS `save_slots` (`id` TEXT NOT NULL, `slotNumber` INTEGER NOT NULL, `title` TEXT NOT NULL, `notes` TEXT NOT NULL, `universeDescription` TEXT NOT NULL, `isEmpty` INTEGER NOT NULL, `previewUserName` TEXT NOT NULL, `previewUserUsername` TEXT NOT NULL, `previewUserAvatarPath` TEXT, `characterCount` INTEGER NOT NULL, `postCount` INTEGER NOT NULL, `messageCount` INTEGER NOT NULL, `themeName` TEXT NOT NULL, `snapshotJson` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
 private val CREATE_HISTORY_ENTRIES_V8 =
     "CREATE TABLE IF NOT EXISTS `history_entries` (`id` TEXT NOT NULL, `entryType` TEXT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `resultDescription` TEXT NOT NULL, `impactSummary` TEXT NOT NULL, `optionsJson` TEXT NOT NULL, `selectedOptionIndex` INTEGER NOT NULL, `selectedOptionLabel` TEXT NOT NULL, `accountThoughtsJson` TEXT NOT NULL, `linkedPostId` TEXT, `trendingTag` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+
+/** v10 CREATE statements: the v9 tables plus `dayIndex` (simulation day,
+ *  1-based per save slot) as the last column. Exact Room-generated SQL. */
+private val CREATE_SOCIAL_POSTS_V10 =
+    "CREATE TABLE IF NOT EXISTS `social_posts` (`id` TEXT NOT NULL, `authorId` TEXT NOT NULL, `isUserAuthor` INTEGER NOT NULL, `textContent` TEXT NOT NULL, `imagePath` TEXT, `imagePrompt` TEXT, `imageStatus` TEXT NOT NULL, `imageError` TEXT, `likeCount` INTEGER NOT NULL, `isLikedByUser` INTEGER NOT NULL, `repostCount` INTEGER NOT NULL, `isRepostedByUser` INTEGER NOT NULL, `trendingTag` TEXT, `createdAt` INTEGER NOT NULL, `dayIndex` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+private val CREATE_POST_COMMENTS_V10 =
+    "CREATE TABLE IF NOT EXISTS `post_comments` (`id` TEXT NOT NULL, `postId` TEXT NOT NULL, `authorId` TEXT NOT NULL, `isUserAuthor` INTEGER NOT NULL, `authorName` TEXT NOT NULL, `authorUsername` TEXT NOT NULL, `authorAvatarPath` TEXT, `textContent` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `dayIndex` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+private val CREATE_DIRECT_MESSAGES_V10 =
+    "CREATE TABLE IF NOT EXISTS `direct_messages` (`id` TEXT NOT NULL, `characterId` TEXT NOT NULL, `isFromUser` INTEGER NOT NULL, `textContent` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `dayIndex` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+private val CREATE_HISTORY_ENTRIES_V10 =
+    "CREATE TABLE IF NOT EXISTS `history_entries` (`id` TEXT NOT NULL, `entryType` TEXT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `resultDescription` TEXT NOT NULL, `impactSummary` TEXT NOT NULL, `optionsJson` TEXT NOT NULL, `selectedOptionIndex` INTEGER NOT NULL, `selectedOptionLabel` TEXT NOT NULL, `accountThoughtsJson` TEXT NOT NULL, `linkedPostId` TEXT, `trendingTag` TEXT, `createdAt` INTEGER NOT NULL, `dayIndex` INTEGER NOT NULL, PRIMARY KEY(`id`))"
 
 /**
  * v7 -> v8: history_entries dropped the `diceRollEnabled` and `d20Value`
@@ -91,7 +102,9 @@ private fun mergedLoreSelectExpression(hasLoreColumn: Boolean): String =
  * every other column is copied unchanged. All other tables are identical
  * between v8 and v9.
  */
-val MIGRATION_8_9 = object : Migration(8, CURRENT_DB_VERSION) {
+// End version pinned to 9: CURRENT_DB_VERSION is now 10, and using it here
+// would make Room take an 8 -> 10 hop that skips MIGRATION_9_10 entirely.
+val MIGRATION_8_9 = object : Migration(8, 9) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("DROP TABLE IF EXISTS `ai_characters_v8`")
         if (db.tableColumns("ai_characters").isEmpty()) {
@@ -130,7 +143,69 @@ val MIGRATION_8_9 = object : Migration(8, CURRENT_DB_VERSION) {
     }
 }
 
-/** One v9 table: its CREATE statement plus a SQL default expression per
+/**
+ * v9 -> v10: every timeline row gains a simulation `dayIndex`. The four
+ * affected tables are recreated (exact v10 CREATE statements above) with
+ * every existing row stamped day 1; the repository then backfills proper
+ * day numbers from `createdAt` calendar dates on first launch (see
+ * AiSocialMediaRepository.backfillLegacyDayIndices). All other tables are
+ * identical between v9 and v10.
+ */
+val MIGRATION_9_10 = object : Migration(9, CURRENT_DB_VERSION) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        fun recreateWithDayOne(
+            table: String,
+            createSql: String,
+            columns: List<String>
+        ) {
+            db.execSQL("DROP TABLE IF EXISTS `${table}_v9`")
+            if (db.tableColumns(table).isEmpty()) {
+                db.execSQL(createSql)
+                return
+            }
+            val columnList = columns.joinToString(", ") { "`$it`" }
+            db.execSQL("ALTER TABLE `$table` RENAME TO `${table}_v9`")
+            db.execSQL(createSql)
+            db.execSQL(
+                "INSERT INTO `$table` ($columnList, `dayIndex`) " +
+                    "SELECT $columnList, 1 FROM `${table}_v9`"
+            )
+            db.execSQL("DROP TABLE `${table}_v9`")
+        }
+
+        recreateWithDayOne(
+            "social_posts", CREATE_SOCIAL_POSTS_V10,
+            listOf(
+                "id", "authorId", "isUserAuthor", "textContent", "imagePath",
+                "imagePrompt", "imageStatus", "imageError", "likeCount",
+                "isLikedByUser", "repostCount", "isRepostedByUser",
+                "trendingTag", "createdAt"
+            )
+        )
+        recreateWithDayOne(
+            "post_comments", CREATE_POST_COMMENTS_V10,
+            listOf(
+                "id", "postId", "authorId", "isUserAuthor", "authorName",
+                "authorUsername", "authorAvatarPath", "textContent", "createdAt"
+            )
+        )
+        recreateWithDayOne(
+            "direct_messages", CREATE_DIRECT_MESSAGES_V10,
+            listOf("id", "characterId", "isFromUser", "textContent", "createdAt")
+        )
+        recreateWithDayOne(
+            "history_entries", CREATE_HISTORY_ENTRIES_V10,
+            listOf(
+                "id", "entryType", "title", "description", "resultDescription",
+                "impactSummary", "optionsJson", "selectedOptionIndex",
+                "selectedOptionLabel", "accountThoughtsJson", "linkedPostId",
+                "trendingTag", "createdAt"
+            )
+        )
+    }
+}
+
+/** One v10 table: its CREATE statement plus a SQL default expression per
  *  column, used when an older database predates that column. */
 private data class TableSpec(
     val tableName: String,
@@ -140,7 +215,7 @@ private data class TableSpec(
 
 private fun sqlStringLiteral(value: String): String = "'" + value.replace("'", "''") + "'"
 
-private val TABLE_SPECS_V9: List<TableSpec> = run {
+private val TABLE_SPECS_V10: List<TableSpec> = run {
     val universeLiteral = sqlStringLiteral(DEFAULT_UNIVERSE_DESCRIPTION)
     listOf(
         TableSpec(
@@ -163,28 +238,28 @@ private val TABLE_SPECS_V9: List<TableSpec> = run {
             )
         ),
         TableSpec(
-            "social_posts", CREATE_SOCIAL_POSTS_V8,
+            "social_posts", CREATE_SOCIAL_POSTS_V10,
             listOf(
                 "id" to "''", "authorId" to "''", "isUserAuthor" to "0", "textContent" to "''",
                 "imagePath" to "NULL", "imagePrompt" to "NULL", "imageStatus" to "'NONE'",
                 "imageError" to "NULL", "likeCount" to "0", "isLikedByUser" to "0",
                 "repostCount" to "0", "isRepostedByUser" to "0", "trendingTag" to "NULL",
-                "createdAt" to "0"
+                "createdAt" to "0", "dayIndex" to "1"
             )
         ),
         TableSpec(
-            "post_comments", CREATE_POST_COMMENTS_V8,
+            "post_comments", CREATE_POST_COMMENTS_V10,
             listOf(
                 "id" to "''", "postId" to "''", "authorId" to "''", "isUserAuthor" to "0",
                 "authorName" to "''", "authorUsername" to "''", "authorAvatarPath" to "NULL",
-                "textContent" to "''", "createdAt" to "0"
+                "textContent" to "''", "createdAt" to "0", "dayIndex" to "1"
             )
         ),
         TableSpec(
-            "direct_messages", CREATE_DIRECT_MESSAGES_V8,
+            "direct_messages", CREATE_DIRECT_MESSAGES_V10,
             listOf(
                 "id" to "''", "characterId" to "''", "isFromUser" to "0",
-                "textContent" to "''", "createdAt" to "0"
+                "textContent" to "''", "createdAt" to "0", "dayIndex" to "1"
             )
         ),
         TableSpec(
@@ -199,13 +274,13 @@ private val TABLE_SPECS_V9: List<TableSpec> = run {
             )
         ),
         TableSpec(
-            "history_entries", CREATE_HISTORY_ENTRIES_V8,
+            "history_entries", CREATE_HISTORY_ENTRIES_V10,
             listOf(
                 "id" to "''", "entryType" to "'EVENT'", "title" to "''", "description" to "''",
                 "resultDescription" to "''", "impactSummary" to "''", "optionsJson" to "'[]'",
                 "selectedOptionIndex" to "-1", "selectedOptionLabel" to "''",
                 "accountThoughtsJson" to "'[]'", "linkedPostId" to "NULL", "trendingTag" to "NULL",
-                "createdAt" to "0"
+                "createdAt" to "0", "dayIndex" to "1"
             )
         )
     )
@@ -214,7 +289,7 @@ private val TABLE_SPECS_V9: List<TableSpec> = run {
 /**
  * Data-preserving salvage migration for database versions whose exact schema
  * is unknown (v1-v6 predate schema export in this repo). Instead of guessing
- * those schemas it introspects the actual tables: each v9 table is recreated
+ * those schemas it introspects the actual tables: each v10 table is recreated
  * and every column that exists in the old table is copied across; columns
  * the old schema never had get their entity default. A legacy
  * `personalityPrompt` column is merged into `loreDescription` (see
@@ -224,7 +299,7 @@ private val TABLE_SPECS_V9: List<TableSpec> = run {
 fun dataPreservingMigration(fromVersion: Int): Migration =
     object : Migration(fromVersion, CURRENT_DB_VERSION) {
         override fun migrate(db: SupportSQLiteDatabase) {
-            for (spec in TABLE_SPECS_V9) {
+            for (spec in TABLE_SPECS_V10) {
                 salvageTable(db, spec)
             }
         }
@@ -271,5 +346,5 @@ internal fun SupportSQLiteDatabase.tableColumns(tableName: String): Set<String> 
 
 /** Every supported upgrade path. Registered with Room in one place so no
  *  version hop can silently fall back to destructive migration. */
-val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_7_8, MIGRATION_8_9) +
+val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10) +
     (1 until 7).map { dataPreservingMigration(it) }.toTypedArray()

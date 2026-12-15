@@ -5,7 +5,7 @@ guarantee that, and the checklist for changing the database schema.
 
 ## Why this exists
 
-The Room database (`ai_social_media_offline.db`, currently **v9**) was
+The Room database (`ai_social_media_offline.db`, currently **v10**) was
 previously built with `fallbackToDestructiveMigration(dropAllTables = true)`
 and `exportSchema = false`. Any schema change — e.g. v7 → v8 dropping two
 `history_entries` columns — silently dropped every table: profile, cast,
@@ -24,9 +24,15 @@ in its place are explicit migrations, pre-migration snapshots, and backups.
   `personalityPrompt` column, merging its text into `loreDescription` (the
   Description, where personality/voice now lives) and copying every other
   column unchanged.
-- **1–6 → 9** (`dataPreservingMigration`): v1–v6 predate schema export, so
+- **9 → 10**: `social_posts`, `post_comments`, `direct_messages` and
+  `history_entries` gain a `dayIndex` column (simulation day, 1-based per
+  save slot). The four tables are recreated with the exact v10 CREATE
+  statements and every row stamped day 1; the repository then backfills
+  real day numbers from `createdAt` calendar dates on first launch (and
+  when an old-format slot snapshot or backup is loaded).
+- **1–6 → 10** (`dataPreservingMigration`): v1–v6 predate schema export, so
   their exact schemas are not in the repo. Instead of guessing, the salvage
-  migration introspects the actual tables: each v9 table is recreated and
+  migration introspects the actual tables: each v10 table is recreated and
   every column present in the old table is copied across (a legacy
   `personalityPrompt` column is likewise merged into `loreDescription`);
   columns the old schema never had get their entity default. A v3 install
@@ -129,7 +135,7 @@ normal migration path (with a pre-migration snapshot first).
 
 - The v1–v6 salvage migration matches columns **by name**: if an ancient
   build renamed a column or a whole table, that data takes the new column's
-  default instead of being carried over. Tables unknown to v9 are dropped.
+  default instead of being carried over. Tables unknown to v10 are dropped.
   (Still strictly better than the previous behaviour: total wipe.)
 - Media files already deleted from disk before a backup are not in the zip;
   on restore their references become placeholders.

@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,6 +56,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.HistoryEntryDisplay
 import com.example.data.local.HistoryEntryType
+import com.example.ui.components.DayHeader
+import com.example.ui.components.daySubtitle
 import com.example.ui.components.RelationshipScoreColor
 import com.example.ui.components.formatSignedScore
 import com.example.ui.theme.LocalAiSocialMediaColors
@@ -68,7 +71,11 @@ private enum class HistoryFilter(val label: String) {
     POSTS("Posts")
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(
+    ExperimentalMaterial3Api::class,
+    ExperimentalLayoutApi::class,
+    ExperimentalFoundationApi::class
+)
 @Composable
 fun HistoryScreen(
     entries: List<HistoryEntryDisplay>,
@@ -99,11 +106,33 @@ fun HistoryScreen(
         }
     }
 
-    LaunchedEffect(highlightedEntryId, filtered) {
+    // Entries grouped under their simulation day, newest day first.
+    val grouped = remember(filtered) {
+        filtered.groupBy { it.entity.dayIndex }
+            .toSortedMap(compareByDescending { it })
+    }
+    val currentDayLabel = remember(filtered) {
+        filtered.maxOfOrNull { it.entity.dayIndex } ?: 1
+    }
+
+    LaunchedEffect(highlightedEntryId, grouped) {
         if (!highlightedEntryId.isNullOrBlank()) {
-            val idx = filtered.indexOfFirst { it.entity.id == highlightedEntryId }
-            if (idx >= 0) {
-                listState.animateScrollToItem(idx)
+            // Flat LazyColumn index: one sticky header per day shifts entries.
+            var flatIndex = 0
+            var targetIndex = -1
+            for (dayEntries in grouped.values) {
+                flatIndex += 1 // day header
+                val position = dayEntries.indexOfFirst {
+                    it.entity.id == highlightedEntryId
+                }
+                if (position >= 0) {
+                    targetIndex = flatIndex + position
+                    break
+                }
+                flatIndex += dayEntries.size
+            }
+            if (targetIndex >= 0) {
+                listState.animateScrollToItem(targetIndex)
             }
         }
     }
@@ -205,7 +234,20 @@ fun HistoryScreen(
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 48.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        items(filtered, key = { it.entity.id }) { item ->
+                        grouped.forEach { (day, dayEntries) ->
+                            stickyHeader(key = "history_day_header_$day") {
+                                DayHeader(
+                                    dayIndex = day,
+                                    subtitle = daySubtitle(
+                                        dayIndex = day,
+                                        earliestMs = dayEntries.minOf { it.entity.createdAt },
+                                        currentDay = currentDayLabel
+                                    ),
+                                    itemCount = dayEntries.size,
+                                    countLabel = "entries"
+                                )
+                            }
+                        items(dayEntries, key = { it.entity.id }) { item ->
                             val entity = item.entity
                             val isEvent = entity.entryType == HistoryEntryType.EVENT.name
                             val isHighlighted = entity.id == highlightedEntryId
@@ -491,6 +533,7 @@ fun HistoryScreen(
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }

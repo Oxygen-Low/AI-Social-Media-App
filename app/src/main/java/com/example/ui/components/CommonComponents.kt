@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -80,6 +81,9 @@ import com.example.ui.theme.AppThemeOption
 import com.example.ui.theme.LocalAiSocialMediaColors
 import com.example.ui.theme.paletteFor
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val AvatarFallbackPalettes = listOf(
     Color(0xFF2563EB) to Color(0xFF60A5FA),
@@ -446,6 +450,67 @@ fun SocialPostCard(
                     )
                 }
             }
+        }
+    }
+}
+
+/** "Today" / "Yesterday" / calendar date for a simulation day header. */
+fun daySubtitle(dayIndex: Int, earliestMs: Long, currentDay: Int): String = when {
+    dayIndex >= currentDay -> "Today"
+    dayIndex == currentDay - 1 -> "Yesterday"
+    else -> SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(earliestMs))
+}
+
+/**
+ * Sticky separator between simulation days in the feed/history lists, e.g.
+ * "Day 12 · Yesterday · 6 posts".
+ */
+@Composable
+fun DayHeader(
+    dayIndex: Int,
+    subtitle: String,
+    itemCount: Int = 0,
+    countLabel: String = "posts",
+    modifier: Modifier = Modifier
+) {
+    val ext = LocalAiSocialMediaColors.current
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, ext.cardBorder),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("day_header_$dayIndex")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.CalendarMonth,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Day $dayIndex",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = buildString {
+                    append("· $subtitle")
+                    if (itemCount > 0) append(" · $itemCount $countLabel")
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

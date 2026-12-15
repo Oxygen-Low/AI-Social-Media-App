@@ -1578,7 +1578,7 @@ class SocialAiService(
         }
 
         val prompt = """
-            Choose ONE account from CANDIDATE ACCOUNTS to proactively DM the player FIRST right now.
+            Choose ONE account from CANDIDATE ACCOUNTS to proactively DM the player FIRST as the current day ends.
             Trigger moment: $triggerContext
             
             UNIVERSE DESCRIPTION:

@@ -142,6 +142,41 @@ class DatabaseMigrationTest {
     }
 
     @Test
+    fun migrate9To10AddsDayIndexStampedDayOne() {
+        createOldDatabase(
+            TEST_DB_NAME, version = 9,
+            statements = V9_DDL + listOf(
+                V8_HISTORY_DDL_FOR_TEST,
+                "INSERT INTO user_profile VALUES (1, 'Alex Rivera', 'alex.rivera', 'bio text', NULL, 'universe', 'lore', 111)",
+                "INSERT INTO ai_characters VALUES ('char_maya', 'Maya Chen', 'maya.atelier', 'ceramics', 'warm', NULL, 0, 4820, 1, 0, 1, 0, 1, 42, 'Close Friend', 1000)",
+                "INSERT INTO social_posts VALUES ('post_1', 'char_maya', 0, 'day one post', NULL, NULL, 'NONE', NULL, 7, 0, 2, 0, 'MorningRituals', 2000)",
+                "INSERT INTO post_comments VALUES ('cmt_1', 'post_1', 'char_maya', 0, 'Maya Chen', 'maya.atelier', NULL, 'nice', 2100)",
+                "INSERT INTO direct_messages VALUES ('dm_1', 'char_maya', 0, 'hey there', 2200)",
+                "INSERT INTO history_entries VALUES ('hist_1', 'EVENT', 'Pier Art Walk', 'desc', 'result', 'impact', '[]', 1, 'Join in', '[]', NULL, NULL, 4000)"
+            )
+        )
+
+        val db = openRoom(TEST_DB_NAME)
+        try {
+            runBlocking {
+                val dao = db.aiSocialMediaDao()
+                val post = dao.getAllPostsOnce().single()
+                assertEquals("day one post", post.textContent)
+                assertEquals(1, post.dayIndex)
+                assertEquals(1, dao.getAllCommentsOnce().single().dayIndex)
+                assertEquals(1, dao.getAllMessagesOnce().single().dayIndex)
+                val history = dao.getAllHistoryEntriesOnce().single()
+                assertEquals("Pier Art Walk", history.title)
+                assertEquals(1, history.dayIndex)
+                assertEquals(42, dao.getAllCharactersOnce().single().relationshipScore)
+                assertEquals(1, dao.getCurrentDayOnce())
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun salvageMigrationFromUnknownOldVersionPreservesData() {
         // A plausible pre-v7 schema: several columns/entities missing, one
         // table (history_entries) not existing at all. The salvage migration
@@ -184,6 +219,7 @@ class DatabaseMigrationTest {
                 assertEquals("an old post", post.textContent)
                 assertEquals(9, post.likeCount)
                 assertEquals(ImageStatus.NONE.name, post.imageStatus)
+                assertEquals(1, post.dayIndex)
 
                 assertEquals(1, dao.getAllSaveSlotsOnce().size)
                 assertTrue(dao.getAllHistoryEntriesOnce().isEmpty())
@@ -206,7 +242,7 @@ class DatabaseMigrationTest {
         val snapshot = DatabaseSnapshots.snapshotBeforeMigration(context)
         assertNotNull(snapshot)
         assertTrue(snapshot!!.exists())
-        assertTrue(snapshot.name.contains("v7-to-v9"))
+        assertTrue(snapshot.name.contains("v7-to-v10"))
         val snapshotVersion = SQLiteDatabase.openDatabase(
             snapshot.absolutePath, null, SQLiteDatabase.OPEN_READONLY
         ).use { it.version }
@@ -267,5 +303,16 @@ class DatabaseMigrationTest {
             "CREATE TABLE IF NOT EXISTS `save_slots` (`id` TEXT NOT NULL, `slotNumber` INTEGER NOT NULL, `title` TEXT NOT NULL, `notes` TEXT NOT NULL, `universeDescription` TEXT NOT NULL, `isEmpty` INTEGER NOT NULL, `previewUserName` TEXT NOT NULL, `previewUserUsername` TEXT NOT NULL, `previewUserAvatarPath` TEXT, `characterCount` INTEGER NOT NULL, `postCount` INTEGER NOT NULL, `messageCount` INTEGER NOT NULL, `themeName` TEXT NOT NULL, `snapshotJson` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
         const val V8_HISTORY_DDL_FOR_TEST =
             "CREATE TABLE IF NOT EXISTS `history_entries` (`id` TEXT NOT NULL, `entryType` TEXT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `resultDescription` TEXT NOT NULL, `impactSummary` TEXT NOT NULL, `optionsJson` TEXT NOT NULL, `selectedOptionIndex` INTEGER NOT NULL, `selectedOptionLabel` TEXT NOT NULL, `accountThoughtsJson` TEXT NOT NULL, `linkedPostId` TEXT, `trendingTag` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+
+        // v9 DDL: ai_characters without personalityPrompt; every other table
+        // identical to v8 (timeline tables gain dayIndex only in v10).
+        val V9_DDL = listOf(
+            "CREATE TABLE IF NOT EXISTS `user_profile` (`id` INTEGER NOT NULL, `name` TEXT NOT NULL, `username` TEXT NOT NULL, `bio` TEXT NOT NULL, `avatarPath` TEXT, `universeDescription` TEXT NOT NULL, `loreDescription` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+            "CREATE TABLE IF NOT EXISTS `ai_characters` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `username` TEXT NOT NULL, `bio` TEXT NOT NULL, `loreDescription` TEXT NOT NULL, `avatarPath` TEXT, `accentIndex` INTEGER NOT NULL, `followerCount` INTEGER NOT NULL, `isFollowing` INTEGER NOT NULL, `isAutoGenerated` INTEGER NOT NULL, `isRetained` INTEGER NOT NULL, `isNewsAccount` INTEGER NOT NULL, `isUserCreated` INTEGER NOT NULL, `relationshipScore` INTEGER NOT NULL, `relationshipTitle` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+            "CREATE TABLE IF NOT EXISTS `social_posts` (`id` TEXT NOT NULL, `authorId` TEXT NOT NULL, `isUserAuthor` INTEGER NOT NULL, `textContent` TEXT NOT NULL, `imagePath` TEXT, `imagePrompt` TEXT, `imageStatus` TEXT NOT NULL, `imageError` TEXT, `likeCount` INTEGER NOT NULL, `isLikedByUser` INTEGER NOT NULL, `repostCount` INTEGER NOT NULL, `isRepostedByUser` INTEGER NOT NULL, `trendingTag` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+            "CREATE TABLE IF NOT EXISTS `post_comments` (`id` TEXT NOT NULL, `postId` TEXT NOT NULL, `authorId` TEXT NOT NULL, `isUserAuthor` INTEGER NOT NULL, `authorName` TEXT NOT NULL, `authorUsername` TEXT NOT NULL, `authorAvatarPath` TEXT, `textContent` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+            "CREATE TABLE IF NOT EXISTS `direct_messages` (`id` TEXT NOT NULL, `characterId` TEXT NOT NULL, `isFromUser` INTEGER NOT NULL, `textContent` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+            "CREATE TABLE IF NOT EXISTS `save_slots` (`id` TEXT NOT NULL, `slotNumber` INTEGER NOT NULL, `title` TEXT NOT NULL, `notes` TEXT NOT NULL, `universeDescription` TEXT NOT NULL, `isEmpty` INTEGER NOT NULL, `previewUserName` TEXT NOT NULL, `previewUserUsername` TEXT NOT NULL, `previewUserAvatarPath` TEXT, `characterCount` INTEGER NOT NULL, `postCount` INTEGER NOT NULL, `messageCount` INTEGER NOT NULL, `themeName` TEXT NOT NULL, `snapshotJson` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+        )
     }
 }
