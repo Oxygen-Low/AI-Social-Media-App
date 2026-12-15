@@ -337,7 +337,7 @@ fun GlobalSettingsScreen(
 
                             SettingsSwitchRow(
                                 title = "Prompt Before Switching Saves",
-                                subtitle = "Ask to save your current timeline before loading another slot",
+                                subtitle = "Confirm before loading another slot (progress auto-saves after every action)",
                                 checked = settings.confirmBeforeSwitchingSaves,
                                 testTag = "toggle_confirm_switch_saves",
                                 onCheckedChange = onToggleConfirmSwitchSaves

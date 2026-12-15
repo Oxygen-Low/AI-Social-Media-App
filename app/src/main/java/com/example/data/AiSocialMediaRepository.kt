@@ -44,6 +44,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.OutputStream
 import java.util.UUID
@@ -90,6 +92,15 @@ class AiSocialMediaRepository(
     private val backupManager: com.example.data.local.BackupManager
 ) {
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Serializes every capture/write of a save-slot snapshot and every slot
+     * switch (load, fresh start, delete, restore). An autosave must never
+     * capture the incoming workspace between a load's `replaceWorkspace()`
+     * and its `setActiveSlotId()` and write it into the previous slot, nor
+     * race a rename/delete with a stale slot row.
+     */
+    private val slotSaveMutex = Mutex()
 
     // --- Generation progress + background image queue -------------------------
     // Text generation drives the loading card; once it finishes the card goes
@@ -191,7 +202,9 @@ class AiSocialMediaRepository(
         dao.observeMessagesForCharacter(characterId)
 
     suspend fun ensureSeeded() {
-        SeedInitializer.ensureSeeded(dao, mediaStore, preferences)
+        slotSaveMutex.withLock {
+            SeedInitializer.ensureSeeded(dao, mediaStore, preferences)
+        }
     }
 
     // --- Backup & Restore (see BackupManager / BackupArchive) ---------------
@@ -235,13 +248,21 @@ class AiSocialMediaRepository(
         backupManager.inspect(file)
 
     /** Restores a backup, taking a safety backup of current data first. */
-    suspend fun restoreBackupFrom(file: File) = backupManager.restoreFromFile(file)
+    suspend fun restoreBackupFrom(file: File) {
+        // Hold the slot lock across the whole restore so a concurrent
+        // autosave cannot snapshot the restored workspace into the
+        // pre-restore active slot (see slotSaveMutex).
+        slotSaveMutex.withLock { backupManager.restoreFromFile(file) }
+    }
 
     /** Weekly background safety backup when none is recent. */
     suspend fun maybeCreateScheduledBackup() = backupManager.maybeCreateScheduledBackup()
 
     suspend fun setTheme(theme: AppThemeOption) {
         preferences.setTheme(theme)
+        // The slot snapshot records the theme name, so keep the active
+        // slot's copy in step (autosave skips the write if unchanged).
+        autosaveCurrentToActiveSlot()
     }
 
     suspend fun setPhotoGenMode(mode: PhotoGenMode) {
@@ -316,6 +337,7 @@ class AiSocialMediaRepository(
                 updatedAt = System.currentTimeMillis()
             )
         )
+        autosaveCurrentToActiveSlot()
     }
 
     suspend fun updateUniverseDescription(universeDescription: String) {
@@ -339,6 +361,8 @@ class AiSocialMediaRepository(
                 dao.upsertSaveSlot(slot.copy(universeDescription = cleanUniverse))
             }
         }
+        // Also sync the universe inside the slot's snapshot (and previews).
+        autosaveCurrentToActiveSlot()
     }
 
     suspend fun upsertCharacter(
@@ -377,6 +401,7 @@ class AiSocialMediaRepository(
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         dao.upsertCharacter(entity)
+        autosaveCurrentToActiveSlot()
         return entity
     }
 
@@ -384,6 +409,7 @@ class AiSocialMediaRepository(
         dao.deletePostsByCharacter(characterId)
         dao.deleteMessagesForCharacter(characterId)
         dao.deleteCharacterById(characterId)
+        autosaveCurrentToActiveSlot()
     }
 
     suspend fun generateCharacterPortrait(
@@ -414,6 +440,7 @@ class AiSocialMediaRepository(
                 likeCount = (post.likeCount + if (nowLiked) 1 else -1).coerceAtLeast(0)
             )
         )
+        autosaveCurrentToActiveSlot()
     }
 
     suspend fun toggleRepost(postId: String) {
@@ -425,6 +452,7 @@ class AiSocialMediaRepository(
                 repostCount = (post.repostCount + if (nowReposted) 1 else -1).coerceAtLeast(0)
             )
         )
+        autosaveCurrentToActiveSlot()
     }
 
     suspend fun deletePost(postId: String) {
@@ -440,6 +468,7 @@ class AiSocialMediaRepository(
         }
         dao.deleteCommentsForPost(postId)
         dao.deletePostById(postId)
+        autosaveCurrentToActiveSlot()
     }
 
     // --- Save Slot Operations ---
@@ -463,23 +492,40 @@ class AiSocialMediaRepository(
         )
     }
 
-    suspend fun saveCurrentToSlot(
+    /**
+     * Captures the live workspace and writes it into [slotId]'s snapshot.
+     * Must be called with [slotSaveMutex] held. Skips the write (and keeps
+     * the slot's `updatedAt`) when the encoded snapshot and all derived
+     * preview fields are already identical, so no-change actions stay cheap.
+     * Never creates an internal backup: that is reserved for explicit saves
+     * (see [saveCurrentToSlot]) so autosaving after every tap cannot thrash
+     * the capped on-device backup list.
+     */
+    private suspend fun writeCurrentSnapshotToSlotLocked(
         slotId: String,
         titleOverride: String? = null,
-        notesOverride: String? = null
+        notesOverride: String? = null,
+        activateSlot: Boolean = true
     ): SaveSlotEntity? {
         val existing = dao.getSaveSlotOnce(slotId) ?: return null
         val snapshot = captureCurrentSnapshot()
-        val now = System.currentTimeMillis()
+        val encoded = SlotSnapshotCodec.encode(snapshot)
         val resolvedTitle = titleOverride?.trim()?.takeIf { it.isNotBlank() }
             ?: if (existing.isEmpty && existing.title.startsWith("Save Slot")) {
                 "Timeline ${existing.slotNumber}"
             } else {
                 existing.title
             }
+        val resolvedNotes = notesOverride?.trim() ?: existing.notes
+        if (!existing.isEmpty && existing.snapshotJson == encoded &&
+            existing.title == resolvedTitle && existing.notes == resolvedNotes
+        ) {
+            if (activateSlot) preferences.setActiveSlotId(slotId)
+            return existing
+        }
         val updated = existing.copy(
             title = resolvedTitle,
-            notes = notesOverride?.trim() ?: existing.notes,
+            notes = resolvedNotes,
             universeDescription = snapshot.userProfile?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION,
             isEmpty = false,
             previewUserName = snapshot.userProfile?.name ?: "User",
@@ -489,26 +535,64 @@ class AiSocialMediaRepository(
             postCount = snapshot.posts.size,
             messageCount = snapshot.messages.size,
             themeName = snapshot.themeName,
-            snapshotJson = SlotSnapshotCodec.encode(snapshot),
-            updatedAt = now
+            snapshotJson = encoded,
+            updatedAt = System.currentTimeMillis()
         )
         dao.upsertSaveSlot(updated)
-        preferences.setActiveSlotId(slotId)
-        backupAfterSlotSave()
+        if (activateSlot) preferences.setActiveSlotId(slotId)
         return updated
     }
 
-    suspend fun loadSlot(slotId: String): SaveSlotEntity {
-        val slot = dao.getSaveSlotOnce(slotId)
-            ?: throw IllegalStateException("Save slot not found.")
-        if (slot.isEmpty || slot.snapshotJson.isBlank()) {
-            throw IllegalStateException("This save slot is empty.")
+    /**
+     * Autosaves the live workspace to the currently active slot. Called at
+     * the end of every mutating action (post, event, comment/reply, DM,
+     * feed pulse, likes, edits, ...) — and right after the first insert of
+     * multi-step actions, so partially completed work (e.g. a post whose
+     * AI reactions failed) still reaches the slot. No-op when no slot is
+     * active or it no longer exists. A failed autosave is logged, never
+     * thrown: the live workspace is already committed, and the next action
+     * (or a manual Save) re-captures it.
+     */
+    private suspend fun autosaveCurrentToActiveSlot() {
+        try {
+            slotSaveMutex.withLock {
+                val slotId = preferences.activeSlotId.first()?.takeIf { it.isNotBlank() }
+                    ?: return@withLock
+                writeCurrentSnapshotToSlotLocked(slotId, activateSlot = false)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Autosave to active slot failed", e)
         }
-        val snapshot = SlotSnapshotCodec.decode(slot.snapshotJson)
-        dao.replaceWorkspace(snapshot)
-        // Themes and preferences are global settings—never overwrite activeTheme on load.
-        preferences.setActiveSlotId(slotId)
-        return slot
+    }
+
+    suspend fun saveCurrentToSlot(
+        slotId: String,
+        titleOverride: String? = null,
+        notesOverride: String? = null
+    ): SaveSlotEntity? {
+        val saved = slotSaveMutex.withLock {
+            writeCurrentSnapshotToSlotLocked(slotId, titleOverride, notesOverride)
+        } ?: return null
+        backupAfterSlotSave()
+        return saved
+    }
+
+    suspend fun loadSlot(slotId: String): SaveSlotEntity {
+        // Held across replaceWorkspace + setActiveSlotId: see slotSaveMutex.
+        return slotSaveMutex.withLock {
+            val slot = dao.getSaveSlotOnce(slotId)
+                ?: throw IllegalStateException("Save slot not found.")
+            if (slot.isEmpty || slot.snapshotJson.isBlank()) {
+                throw IllegalStateException("This save slot is empty.")
+            }
+            val snapshot = SlotSnapshotCodec.decode(slot.snapshotJson)
+            dao.replaceWorkspace(snapshot)
+            // Themes and preferences are global settings—never overwrite activeTheme on load.
+            preferences.setActiveSlotId(slotId)
+            slot
+        }
     }
 
     suspend fun startFreshInSlot(
@@ -518,65 +602,70 @@ class AiSocialMediaRepository(
         universeDescription: String,
         mode: NewSlotMode
     ): SaveSlotEntity {
-        val existing = dao.getSaveSlotOnce(slotId)
-            ?: throw IllegalStateException("Save slot not found.")
-        val currentUser = dao.getUserProfileOnce()
-        val currentTheme = preferences.activeTheme.first()
-        val cleanUniverse = universeDescription.trim().ifBlank {
-            currentUser?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION
-        }
-
-        val snapshot = when (mode) {
-            NewSlotMode.CLONE_CURRENT -> {
-                val base = captureCurrentSnapshot()
-                if (universeDescription.isNotBlank() && base.userProfile != null) {
-                    base.copy(userProfile = base.userProfile.copy(universeDescription = cleanUniverse))
-                } else {
-                    base
-                }
+        // Held across replaceWorkspace + slot write + setActiveSlotId,
+        // for the same reason as loadSlot (see slotSaveMutex). The new
+        // slot is written directly here, never via autosave.
+        return slotSaveMutex.withLock {
+            val existing = dao.getSaveSlotOnce(slotId)
+                ?: throw IllegalStateException("Save slot not found.")
+            val currentUser = dao.getUserProfileOnce()
+            val currentTheme = preferences.activeTheme.first()
+            val cleanUniverse = universeDescription.trim().ifBlank {
+                currentUser?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION
             }
-            NewSlotMode.FRESH_STARTER -> SeedInitializer.createStarterSnapshot(
-                mediaStore = mediaStore,
-                existingUser = currentUser,
-                universeDescription = cleanUniverse,
-                themeName = currentTheme.name
-            )
-            NewSlotMode.BLANK_SLATE -> WorkspaceSnapshot(
-                userProfile = (currentUser ?: UserProfileEntity(
-                    id = 1,
-                    name = "Alex Rivera",
-                    username = "alex.rivera",
-                    bio = "Fresh timeline."
-                )).copy(universeDescription = cleanUniverse),
-                characters = emptyList(),
-                posts = emptyList(),
-                comments = emptyList(),
-                messages = emptyList(),
-                themeName = currentTheme.name
-            )
-        }
 
-        dao.replaceWorkspace(snapshot)
-        val now = System.currentTimeMillis()
-        val updated = existing.copy(
-            title = title.trim().ifBlank { "Timeline ${existing.slotNumber}" },
-            notes = notes.trim(),
-            universeDescription = snapshot.userProfile?.universeDescription ?: cleanUniverse,
-            isEmpty = false,
-            previewUserName = snapshot.userProfile?.name ?: "User",
-            previewUserUsername = snapshot.userProfile?.username ?: "user",
-            previewUserAvatarPath = snapshot.userProfile?.avatarPath,
-            characterCount = snapshot.characters.count { !it.isAutoGenerated && !it.isNewsAccount },
-            postCount = snapshot.posts.size,
-            messageCount = snapshot.messages.size,
-            themeName = snapshot.themeName,
-            snapshotJson = SlotSnapshotCodec.encode(snapshot),
-            updatedAt = now
-        )
-        dao.upsertSaveSlot(updated)
-        preferences.setActiveSlotId(slotId)
-        backupAfterSlotSave()
-        return updated
+            val snapshot = when (mode) {
+                NewSlotMode.CLONE_CURRENT -> {
+                    val base = captureCurrentSnapshot()
+                    if (universeDescription.isNotBlank() && base.userProfile != null) {
+                        base.copy(userProfile = base.userProfile.copy(universeDescription = cleanUniverse))
+                    } else {
+                        base
+                    }
+                }
+                NewSlotMode.FRESH_STARTER -> SeedInitializer.createStarterSnapshot(
+                    mediaStore = mediaStore,
+                    existingUser = currentUser,
+                    universeDescription = cleanUniverse,
+                    themeName = currentTheme.name
+                )
+                NewSlotMode.BLANK_SLATE -> WorkspaceSnapshot(
+                    userProfile = (currentUser ?: UserProfileEntity(
+                        id = 1,
+                        name = "Alex Rivera",
+                        username = "alex.rivera",
+                        bio = "Fresh timeline."
+                    )).copy(universeDescription = cleanUniverse),
+                    characters = emptyList(),
+                    posts = emptyList(),
+                    comments = emptyList(),
+                    messages = emptyList(),
+                    themeName = currentTheme.name
+                )
+            }
+
+            dao.replaceWorkspace(snapshot)
+            val now = System.currentTimeMillis()
+            val updated = existing.copy(
+                title = title.trim().ifBlank { "Timeline ${existing.slotNumber}" },
+                notes = notes.trim(),
+                universeDescription = snapshot.userProfile?.universeDescription ?: cleanUniverse,
+                isEmpty = false,
+                previewUserName = snapshot.userProfile?.name ?: "User",
+                previewUserUsername = snapshot.userProfile?.username ?: "user",
+                previewUserAvatarPath = snapshot.userProfile?.avatarPath,
+                characterCount = snapshot.characters.count { !it.isAutoGenerated && !it.isNewsAccount },
+                postCount = snapshot.posts.size,
+                messageCount = snapshot.messages.size,
+                themeName = snapshot.themeName,
+                snapshotJson = SlotSnapshotCodec.encode(snapshot),
+                updatedAt = now
+            )
+            dao.upsertSaveSlot(updated)
+            preferences.setActiveSlotId(slotId)
+            backupAfterSlotSave()
+            updated
+        }
     }
 
     suspend fun createNewSlot(
@@ -600,53 +689,64 @@ class AiSocialMediaRepository(
         return startFreshInSlot(id, blankSlot.title, blankSlot.notes, universeDescription, mode)
     }
 
+    // The slot-row operations below share slotSaveMutex with snapshot
+    // writes so a concurrent autosave cannot resurrect a deleted slot or
+    // overwrite a rename with its stale row copy. None of them autosaves:
+    // they edit the slot table, not the live workspace.
+
     suspend fun renameSlot(slotId: String, newTitle: String, newNotes: String) {
-        val slot = dao.getSaveSlotOnce(slotId) ?: return
-        dao.upsertSaveSlot(
-            slot.copy(
-                title = newTitle.trim().ifBlank { slot.title },
-                notes = newNotes.trim(),
-                updatedAt = System.currentTimeMillis()
-            )
-        )
-    }
-
-    suspend fun duplicateSlot(sourceSlotId: String): SaveSlotEntity? {
-        val source = dao.getSaveSlotOnce(sourceSlotId) ?: return null
-        if (source.isEmpty) return null
-        val allSlots = dao.getAllSaveSlotsOnce()
-        val nextNumber = (allSlots.maxOfOrNull { it.slotNumber } ?: 0) + 1
-        val copy = source.copy(
-            id = "slot_${UUID.randomUUID().toString().take(8)}",
-            slotNumber = nextNumber,
-            title = "${source.title} (Copy)",
-            updatedAt = System.currentTimeMillis()
-        )
-        dao.upsertSaveSlot(copy)
-        return copy
-    }
-
-    suspend fun deleteOrClearSlot(slotId: String) {
-        val allSlots = dao.getAllSaveSlotsOnce()
-        val target = allSlots.find { it.id == slotId } ?: return
-        val currentActive = preferences.activeSlotId.first()
-        if (allSlots.size <= 3 && target.slotNumber <= 3) {
+        slotSaveMutex.withLock {
+            val slot = dao.getSaveSlotOnce(slotId) ?: return@withLock
             dao.upsertSaveSlot(
-                SaveSlotEntity(
-                    id = target.id,
-                    slotNumber = target.slotNumber,
-                    title = "Save Slot ${target.slotNumber}",
-                    notes = "",
-                    isEmpty = true,
+                slot.copy(
+                    title = newTitle.trim().ifBlank { slot.title },
+                    notes = newNotes.trim(),
                     updatedAt = System.currentTimeMillis()
                 )
             )
-        } else {
-            dao.deleteSaveSlotById(slotId)
         }
-        if (currentActive == slotId) {
-            val fallback = dao.getAllSaveSlotsOnce().firstOrNull { !it.isEmpty }?.id
-            preferences.setActiveSlotId(fallback)
+    }
+
+    suspend fun duplicateSlot(sourceSlotId: String): SaveSlotEntity? {
+        return slotSaveMutex.withLock {
+            val source = dao.getSaveSlotOnce(sourceSlotId) ?: return@withLock null
+            if (source.isEmpty) return@withLock null
+            val allSlots = dao.getAllSaveSlotsOnce()
+            val nextNumber = (allSlots.maxOfOrNull { it.slotNumber } ?: 0) + 1
+            val copy = source.copy(
+                id = "slot_${UUID.randomUUID().toString().take(8)}",
+                slotNumber = nextNumber,
+                title = "${source.title} (Copy)",
+                updatedAt = System.currentTimeMillis()
+            )
+            dao.upsertSaveSlot(copy)
+            copy
+        }
+    }
+
+    suspend fun deleteOrClearSlot(slotId: String) {
+        slotSaveMutex.withLock {
+            val allSlots = dao.getAllSaveSlotsOnce()
+            val target = allSlots.find { it.id == slotId } ?: return@withLock
+            val currentActive = preferences.activeSlotId.first()
+            if (allSlots.size <= 3 && target.slotNumber <= 3) {
+                dao.upsertSaveSlot(
+                    SaveSlotEntity(
+                        id = target.id,
+                        slotNumber = target.slotNumber,
+                        title = "Save Slot ${target.slotNumber}",
+                        notes = "",
+                        isEmpty = true,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            } else {
+                dao.deleteSaveSlotById(slotId)
+            }
+            if (currentActive == slotId) {
+                val fallback = dao.getAllSaveSlotsOnce().firstOrNull { !it.isEmpty }?.id
+                preferences.setActiveSlotId(fallback)
+            }
         }
     }
 
@@ -746,6 +846,8 @@ class AiSocialMediaRepository(
             throw e
         } catch (e: Exception) {
             setGenerationProgress(null)
+            // Accounts may already have been created while resolving drafts.
+            autosaveCurrentToActiveSlot()
             throw e
         }
         val baseTime = System.currentTimeMillis()
@@ -902,6 +1004,9 @@ class AiSocialMediaRepository(
                     current.copy(isTextPhase = false)
                 }
         }
+        // Background post images autosave themselves when they finish;
+        // this captures the posts, comments and accounts from the pulse.
+        autosaveCurrentToActiveSlot()
         return createdPosts.size
     }
 
@@ -993,6 +1098,8 @@ class AiSocialMediaRepository(
                 universeDescription = universeDescription
             )
             val savedPath = mediaStore.saveBitmap(generated, "post_${author.id}")
+            // If the post is gone, the workspace was switched meanwhile;
+            // that load already saved its own slot — don't autosave here.
             val current = dao.getPostOnce(postId) ?: return
             dao.updatePost(
                 current.copy(
@@ -1001,6 +1108,7 @@ class AiSocialMediaRepository(
                     imageError = null
                 )
             )
+            autosaveCurrentToActiveSlot()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1012,6 +1120,7 @@ class AiSocialMediaRepository(
                     imageError = e.localizedMessage ?: "Failed to generate photo."
                 )
             )
+            autosaveCurrentToActiveSlot()
         }
     }
 
@@ -1036,6 +1145,10 @@ class AiSocialMediaRepository(
             createdAt = System.currentTimeMillis()
         )
         dao.upsertPost(post)
+        // Persist the post itself before gathering AI reactions, so it
+        // reaches the slot even if reaction generation then fails (the
+        // ViewModel keeps the locally posted post in that case).
+        autosaveCurrentToActiveSlot()
 
         val settings = preferences.globalSettings.first()
         val eligiblePool = dao.getAllCharactersOnce()
@@ -1088,6 +1201,9 @@ class AiSocialMediaRepository(
                 dao.upsertComments(commentEntities)
                 collectedComments.addAll(commentEntities)
             }
+            // Likes + first reactions are committed; save them before the
+            // possible top-up batch below can fail.
+            autosaveCurrentToActiveSlot()
 
             if (commentEntities.size < 6) {
                 val neededMin = 6 - commentEntities.size
@@ -1169,6 +1285,8 @@ class AiSocialMediaRepository(
             }
         }.trim().take(300)
 
+        // Final state: top-up comments, relationship impacts, history entry.
+        autosaveCurrentToActiveSlot()
         return PublishPostOutcome(
             postId = postId,
             historyEntry = historyEntry,
@@ -1271,6 +1389,9 @@ class AiSocialMediaRepository(
         dao.upsertHistoryEntry(entry)
 
         val popupText = resolution.shortPopupSummary.ifBlank { resolution.resultDescription }.take(300)
+        // Covers fresh resolutions and response regenerations alike
+        // (relationship-score reverts/re-applies included).
+        autosaveCurrentToActiveSlot()
         return ResolvedEventOutcome(entry = entry, shortPopupSummary = popupText)
     }
 
@@ -1317,6 +1438,7 @@ class AiSocialMediaRepository(
         // Only update the relationship title; keep the current -100..100 score unchanged.
         val updated = character.copy(relationshipTitle = newTitle)
         dao.upsertCharacter(updated)
+        autosaveCurrentToActiveSlot()
         return updated
     }
 
@@ -1372,6 +1494,9 @@ class AiSocialMediaRepository(
             createdAt = now
         )
         dao.upsertComment(userComment)
+        // Save the user's comment before the AI reply is generated, so it
+        // reaches the slot even if that generation fails.
+        autosaveCurrentToActiveSlot()
 
         val allCharacters = dao.getAllCharactersOnce()
         val history = dao.getCommentsForPostOnce(postId)
@@ -1418,6 +1543,7 @@ class AiSocialMediaRepository(
             impacts = result.relationshipImpacts,
             charactersById = eligiblePool.associateBy { it.id }
         )
+        autosaveCurrentToActiveSlot()
     }
 
     suspend fun sendDirectMessage(
@@ -1440,6 +1566,9 @@ class AiSocialMediaRepository(
             createdAt = System.currentTimeMillis()
         )
         dao.upsertMessage(userMsg)
+        // Save the outgoing DM before streaming the reply, so it reaches
+        // the slot even if the reply generation fails.
+        autosaveCurrentToActiveSlot()
 
         val otherAccounts = dao.getAllCharactersOnce()
             .filter { it.id != characterId && ((!it.isAutoGenerated && !it.isNewsAccount) || it.isRetained) }
@@ -1461,6 +1590,7 @@ class AiSocialMediaRepository(
                 createdAt = System.currentTimeMillis()
             )
         )
+        autosaveCurrentToActiveSlot()
     }
 
     suspend fun triggerProactiveDm(
@@ -1493,6 +1623,9 @@ class AiSocialMediaRepository(
             createdAt = System.currentTimeMillis()
         )
         dao.upsertMessage(msg)
+        // Proactive DMs arrive in the background (often while the user is
+        // elsewhere); save them now so switching slots can't lose them.
+        autosaveCurrentToActiveSlot()
         return ProactiveDmOutcome(character = sender, message = msg)
     }
 

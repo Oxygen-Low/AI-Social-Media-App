@@ -541,7 +541,9 @@ fun MenuScreen(
             title = { Text("Load ${target.title}?") },
             text = {
                 Text(
-                    "Save your current timeline progress to your active slot before switching to ${target.title}?",
+                    "Your progress already auto-saves to your active slot after every action, " +
+                        "so switching to ${target.title} won't lose anything. " +
+                        "Save & Load also creates a backup; Load Only just switches.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
