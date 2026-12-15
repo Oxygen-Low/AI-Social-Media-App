@@ -1,0 +1,1097 @@
+package com.example.ai
+
+import android.graphics.Bitmap
+import com.example.data.local.AccountThought
+import com.example.data.local.AiCharacterEntity
+import com.example.data.local.DEFAULT_UNIVERSE_DESCRIPTION
+import com.example.data.local.DirectMessageEntity
+import com.example.data.local.EventOptionSpec
+import com.example.data.local.HistoryEntryEntity
+import com.example.data.local.PhotoGenMode
+import com.example.data.local.PostCommentEntity
+import com.example.data.local.RandomEventDraft
+import com.example.data.local.RelationshipTitleType
+import com.example.data.local.SocialPostEntity
+import com.example.data.local.UserProfileEntity
+import com.example.data.local.d20TierLabel
+import org.json.JSONObject
+import kotlin.random.Random
+
+private const val TAG = "SocialAiService"
+
+data class AutoAccountSpec(
+    val name: String,
+    val username: String,
+    val bio: String,
+    val personalityPrompt: String,
+    val isNewsOutlet: Boolean = false
+)
+
+data class GeneratedCommentDraft(
+    val characterId: String?,
+    val autoAccount: AutoAccountSpec?,
+    val textContent: String
+)
+
+data class GeneratedPostDraft(
+    val characterId: String?,
+    val autoAccount: AutoAccountSpec?,
+    val textContent: String,
+    val trendingTag: String?,
+    val shouldGeneratePhoto: Boolean,
+    val photoScenePrompt: String?,
+    val initialComments: List<GeneratedCommentDraft>
+)
+
+data class RelationshipImpact(
+    val characterId: String,
+    val scoreDelta: Int,
+    val newTitle: String,
+    val sentiment: String,
+    val thought: String
+)
+
+data class GeneratedReactionBatch(
+    val extraLikes: Int,
+    val comments: List<GeneratedCommentDraft>,
+    val resultSummary: String = "",
+    val impactSummary: String = "",
+    val relationshipImpacts: List<RelationshipImpact> = emptyList()
+)
+
+data class EventResolutionDraft(
+    val resultDescription: String,
+    val impactSummary: String,
+    val shortPopupSummary: String,
+    val relationshipImpacts: List<RelationshipImpact>
+)
+
+data class ThreadReplyResult(
+    val replies: List<GeneratedCommentDraft>,
+    val relationshipImpacts: List<RelationshipImpact>
+)
+
+data class ProactiveDmDraft(
+    val characterId: String,
+    val messageText: String
+)
+
+class SocialAiService(
+    private val beaverApiKeyProvider: suspend () -> String,
+    private val hordeApiKeyProvider: suspend () -> String,
+    // Invoked (and awaited) when a BeaverNet key-usage issue must pause generation
+    // until the user re-checks/resets their key in the UI. See BeaverNetClient.
+    private val keyIssuePauseHandler: suspend (String) -> Unit = {}
+) {
+
+    private val beaverNetClient = BeaverNetClient(beaverApiKeyProvider, keyIssuePauseHandler)
+    private val aiHordeClient = AiHordeClient(hordeApiKeyProvider)
+
+    /**
+     * Runs one JSON-producing BeaverNet request through the model fallback chain.
+     * [imageBitmap] is only ever passed when generating comments that respond to
+     * the specific post carrying that image; it is never attached to unrelated
+     * generations (feed pulses, events, DMs, titles).
+     */
+    private suspend fun generateJsonText(
+        prompt: String,
+        jsonHint: String,
+        maxTokens: Int,
+        imageBitmap: Bitmap? = null
+    ): String = beaverNetClient.completeJson(
+        system = "You are a structured-data generator for a social-media simulation app. " +
+            "Respond with ONLY a single valid JSON object matching this shape: $jsonHint " +
+            "Do not add markdown fences, explanations, or fields outside the shape " +
+            "(except explicitly optional ones described in the request).",
+        userPrompt = prompt,
+        imageBitmap = imageBitmap,
+        maxTokens = maxTokens
+    )
+
+    private suspend fun streamChatReply(
+        messages: List<BeaverChatMessage>,
+        onPartialText: (String) -> Unit
+    ): String = beaverNetClient.streamChat(messages, onPartialText)
+
+    private fun parseAutoAccount(obj: JSONObject?): AutoAccountSpec? {
+        if (obj == null) return null
+        val name = obj.optString("name", "").trim()
+        if (name.isBlank() || name == "null") return null
+        val username = obj.optString("username", "").trim()
+            .removePrefix("@")
+            .lowercase()
+            .replace(Regex("[^a-z0-9._]"), "")
+            .ifBlank { name.lowercase().replace(Regex("[^a-z0-9]"), "").take(16).ifBlank { "member" } }
+        val bio = obj.optString("bio", "").trim().takeIf { it != "null" }.orEmpty()
+        val personality = obj.optString("personalityPrompt", "").trim()
+            .takeIf { it.isNotBlank() && it != "null" }
+            ?: "Authentic local voice in this universe."
+        val isNews = obj.optBoolean("isNewsOutlet", false)
+        return AutoAccountSpec(
+            name = name,
+            username = username,
+            bio = bio,
+            personalityPrompt = personality,
+            isNewsOutlet = isNews
+        )
+    }
+
+    private fun parseCommentDraft(
+        item: JSONObject,
+        validIds: Set<String>
+    ): GeneratedCommentDraft? {
+        val text = item.optString("textContent", "").trim()
+        if (text.isBlank() || text == "null") return null
+        val rawId = item.optString("characterId", "").trim()
+            .takeIf { it.isNotBlank() && it != "null" && it in validIds }
+        val autoSpec = if (rawId == null) parseAutoAccount(item.optJSONObject("newAccount")) else null
+        if (rawId == null && autoSpec == null) return null
+        return GeneratedCommentDraft(
+            characterId = rawId,
+            autoAccount = autoSpec,
+            textContent = text
+        )
+    }
+
+    private fun formatUniverseBlock(universeDescription: String): String {
+        return universeDescription.trim().ifBlank { DEFAULT_UNIVERSE_DESCRIPTION }
+    }
+
+    private fun relationshipDescriptor(c: AiCharacterEntity): String {
+        if (!c.isUserCreated) return ""
+        val signed = if (c.relationshipScore > 0) "+${c.relationshipScore}" else "${c.relationshipScore}"
+        return ", relationshipWithUser=\"${c.relationshipTitle}\" (score=$signed/100)"
+    }
+
+    private fun loreDescriptor(lore: String): String {
+        val clean = lore.trim()
+        if (clean.isBlank()) return ""
+        return ", backgroundDescription=\"${clean.replace("\"", "'")}\""
+    }
+
+    private fun playerLoreSuffix(userProfile: UserProfileEntity): String {
+        val clean = userProfile.loreDescription.trim()
+        if (clean.isBlank()) return ""
+        return ", backgroundDescription (origin, abilities, appearance)=\"${clean.replace("\"", "'")}\""
+    }
+
+    private fun extractMentionHandles(text: String): List<String> {
+        return Regex("(?<=^|\\s|[(\\[\"'])@([a-zA-Z0-9._]+)")
+            .findAll(text)
+            .map { it.groupValues[1] }
+            .distinctBy { it.lowercase() }
+            .toList()
+    }
+
+    suspend fun generateFeedPulse(
+        userProfile: UserProfileEntity,
+        eligibleCharacters: List<AiCharacterEntity>,
+        recentPosts: List<SocialPostEntity>,
+        recentEvents: List<HistoryEntryEntity> = emptyList(),
+        photoGenMode: PhotoGenMode = PhotoGenMode.BALANCED
+    ): List<GeneratedPostDraft> {
+        val universe = formatUniverseBlock(userProfile.universeDescription)
+        val mainCast = eligibleCharacters.filter { !it.isAutoGenerated && !it.isNewsAccount }
+        val newsOutlets = eligibleCharacters.filter { it.isNewsAccount }
+        val autoRegulars = eligibleCharacters.filter { it.isAutoGenerated && !it.isNewsAccount }
+
+        val castSummary = buildString {
+            if (mainCast.isNotEmpty()) {
+                appendLine("USER-MADE / MAIN CAST (aim for 6 to 12 comments on their posts):")
+                mainCast.forEach { c ->
+                    val tag = if (c.isUserCreated) "USER-CREATED" else "Starter Cast"
+                    appendLine("- [$tag] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${c.personalityPrompt}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}")
+                }
+            } else {
+                appendLine("USER-MADE / MAIN CAST: (None yet)")
+            }
+            if (newsOutlets.isNotEmpty()) {
+                appendLine("NEWS ACCOUNTS (post realistic universe & timeline news; aim for 6 to 12 comments):")
+                newsOutlets.forEach { c ->
+                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\"")
+                }
+            } else {
+                appendLine("NEWS ACCOUNTS: (None yet — create a realistic news outlet with newAccount + isNewsOutlet=true!)")
+            }
+            if (autoRegulars.isNotEmpty()) {
+                appendLine("RECURRING COMMUNITY ACCOUNTS (auto-generated locals; aim for 2 to 5 comments on their posts):")
+                autoRegulars.forEach { c ->
+                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${c.personalityPrompt}\"")
+                }
+            }
+        }.trimEnd()
+
+        val recentSummary = if (recentPosts.isEmpty()) {
+            "(Empty feed so far)"
+        } else {
+            recentPosts.take(12).joinToString("\n") { p ->
+                val who = if (p.isUserAuthor) {
+                    "${userProfile.name} (@${userProfile.username})"
+                } else {
+                    val found = eligibleCharacters.find { it.id == p.authorId }
+                    if (found != null) "${found.name} (@${found.username})" else "Community member"
+                }
+                val tagText = p.trendingTag?.let { " #$it" }.orEmpty()
+                "- $who$tagText: \"${p.textContent.take(160)}\" (${p.likeCount} likes)"
+            }
+        }
+
+        val eventsSummary = if (recentEvents.isEmpty()) {
+            ""
+        } else {
+            "\nRECENT RESOLVED UNIVERSE EVENTS (reference these naturally in posts and news coverage):\n" +
+                recentEvents.take(4).joinToString("\n") { ev ->
+                    "- \"${ev.title}\" (Choice: ${ev.selectedOptionLabel}, d20=${ev.d20Value}): ${ev.impactSummary.take(150)}"
+                }
+        }
+
+        val prompt = """
+            You are simulating a lively, realistic social media feed (blend of Status and Aspect) set in the universe described below.
+            Active user: ${userProfile.name} (@${userProfile.username}, bio: "${userProfile.bio}"${playerLoreSuffix(userProfile)}).
+            
+            UNIVERSE DESCRIPTION:
+            $universe
+            
+            EXISTING ACCOUNTS:
+            $castSummary
+            
+            RECENT TIMELINE POSTS (use for continuity AND as material for realistic news stories):
+            $recentSummary
+            $eventsSummary
+            
+            INSTRUCTIONS:
+            - Generate 2 or 3 fresh, varied posts strictly grounded in the UNIVERSE DESCRIPTION:
+              1. Include at least 1 realistic NEWS post from a News Account—either pick a matching existing NEWS ACCOUNT via characterId, OR (especially if none match the universe yet) invent a realistic universe news outlet via newAccount with `isNewsOutlet = true` (e.g., local paper, cultural wire, city bulletin, tech/colony desk). The news post must read like real journalism/breaking dispatch referencing BOTH the UNIVERSE DESCRIPTION and happenings/trends from RECENT TIMELINE POSTS.
+              2. Include 1 post from a USER-MADE / MAIN CAST account (if any exist) OR another account.
+              3. Include 1 post from a brand-new auto-generated community account (`newAccount` with `isNewsOutlet = false`) or recurring community account.
+            - COMMENT COUNTS PER POST (IMPORTANT — follow closely):
+              * If the post author is USER-MADE / MAIN CAST or a NEWS ACCOUNT -> include **6 to 12** distinct, natural comments in `comments`.
+              * If the post author is an AUTO-GENERATED COMMUNITY ACCOUNT -> include **2 to 5** distinct, natural comments in `comments`.
+              * Mix commenters across Main Cast, Recurring Community accounts, and brand-new auto-generated universe commenters (`newAccount` with `isNewsOutlet = false`).
+            - Keep posts and comments authentic, concise, and grounded in the universe—never robotic or meta.
+            - ACCOUNT MENTIONS (@handle): Accounts can naturally `@mention` other accounts from EXISTING ACCOUNTS (including USER-CREATED characters, Starter Cast, News Outlets, Community Regulars) or the active user (`@${userProfile.username}`) using their exact `@username` handle!
+              * Posts can shout out, call out, question, or quote another `@username` (and news outlets can cite or `@mention` relevant accounts involved in a story).
+              * Comments can `@mention` the post author, `@mention` another commenter on the same post to reply to them, or tag another `@username` from the cast. Use mentions organically where social banter makes sense.
+            - Set visualSuitabilityScore (0-100): high (70-95) for visual scenes or news events with clear imagery; low (10-35) for pure text opinions.
+            - Whenever visualSuitabilityScore >= 40, provide a vivid photoScenePrompt grounded in the UNIVERSE DESCRIPTION.
+        """.trimIndent()
+
+        val jsonText = generateJsonText(
+            prompt = prompt,
+            jsonHint = """{"posts":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"personalityPrompt":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string,"trendingTag":string|null,"visualSuitabilityScore":integer,"photoScenePrompt":string|null,"comments":[{"characterId":string|null,"newAccount":object|null,"textContent":string}]}]}""",
+            maxTokens = 8192
+        )
+
+        if (jsonText.isBlank()) {
+            throw IllegalStateException("Model returned an empty response while generating feed posts.")
+        }
+
+        val root = JSONObject(jsonText)
+        val postsArr = root.getJSONArray("posts")
+        val validIds = eligibleCharacters.map { it.id }.toSet()
+        val results = mutableListOf<GeneratedPostDraft>()
+
+        for (i in 0 until postsArr.length()) {
+            val item = postsArr.getJSONObject(i)
+            val rawId = item.optString("characterId", "").trim()
+                .takeIf { it.isNotBlank() && it != "null" && it in validIds }
+            val autoSpec = if (rawId == null) parseAutoAccount(item.optJSONObject("newAccount")) else null
+            val resolvedId = rawId ?: if (autoSpec == null) eligibleCharacters.getOrNull(i % eligibleCharacters.size.coerceAtLeast(1))?.id else null
+            if (resolvedId == null && autoSpec == null) continue
+
+            val text = item.optString("textContent", "").trim()
+            if (text.isBlank()) continue
+
+            val tag = item.optString("trendingTag", "").trim()
+                .removePrefix("#")
+                .takeIf { it.isNotBlank() && it != "null" }
+            val score = item.optInt("visualSuitabilityScore", 0).coerceIn(0, 100)
+            val scene = item.optString("photoScenePrompt", "").trim()
+                .takeIf { it.isNotBlank() && it != "null" }
+
+            val triggerPhoto = if (scene != null) {
+                when (photoGenMode) {
+                    PhotoGenMode.TEXT_ONLY -> false
+                    PhotoGenMode.FREQUENT -> score >= 40 && Random.nextFloat() < 0.90f
+                    PhotoGenMode.BALANCED -> when {
+                        score >= 70 -> Random.nextFloat() < 0.72f
+                        score >= 45 -> Random.nextFloat() < 0.35f
+                        else -> false
+                    }
+                }
+            } else {
+                false
+            }
+
+            val commentsArr = item.optJSONArray("comments")
+            val parsedComments = mutableListOf<GeneratedCommentDraft>()
+            if (commentsArr != null) {
+                for (cIdx in 0 until commentsArr.length()) {
+                    parseCommentDraft(commentsArr.getJSONObject(cIdx), validIds)?.let {
+                        parsedComments.add(it)
+                    }
+                }
+            }
+
+            results.add(
+                GeneratedPostDraft(
+                    characterId = resolvedId,
+                    autoAccount = autoSpec,
+                    textContent = text,
+                    trendingTag = tag,
+                    shouldGeneratePhoto = triggerPhoto,
+                    photoScenePrompt = if (triggerPhoto) scene else null,
+                    initialComments = parsedComments
+                )
+            )
+        }
+        return results
+    }
+
+    suspend fun generatePostReactions(
+        userProfile: UserProfileEntity,
+        eligibleCharacters: List<AiCharacterEntity>,
+        postAuthorName: String,
+        postAuthorHandle: String,
+        post: SocialPostEntity,
+        postBitmap: Bitmap?,
+        minComments: Int = 6,
+        maxComments: Int = 12,
+        existingCommentTexts: List<String> = emptyList()
+    ): GeneratedReactionBatch {
+        val universe = formatUniverseBlock(userProfile.universeDescription)
+        val castSummary = if (eligibleCharacters.isEmpty()) {
+            "(No existing accounts—invent brand-new universe commenters via newAccount with isNewsOutlet=false.)"
+        } else {
+            eligibleCharacters.joinToString("\n") { c ->
+                val kind = when {
+                    c.isUserCreated -> "USER-CREATED"
+                    c.isNewsAccount -> "News Account"
+                    c.isAutoGenerated -> "Community Regular"
+                    else -> "Starter Cast"
+                }
+                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${c.personalityPrompt}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+            }
+        }
+        val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
+        val userCreatedSummary = if (userCreatedList.isEmpty()) {
+            "(None — return an empty `relationshipImpacts` array.)"
+        } else {
+            userCreatedList.joinToString("\n") { c ->
+                "- id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), currentScore=${c.relationshipScore}/100, currentTitle=\"${c.relationshipTitle}\"${loreDescriptor(c.loreDescription)}"
+            }
+        }
+        val existingBlock = if (existingCommentTexts.isEmpty()) {
+            ""
+        } else {
+            "\nALREADY POSTED COMMENTS (do NOT repeat these; add fresh distinct voices):\n" +
+                existingCommentTexts.joinToString("\n") { "- \"$it\"" }
+        }
+
+        val mentionedInPost = extractMentionHandles(post.textContent)
+            .mapNotNull { h -> eligibleCharacters.find { it.username.equals(h, ignoreCase = true) } }
+        val mentionedPostBlock = if (mentionedInPost.isEmpty()) {
+            ""
+        } else {
+            "\nACCOUNTS EXPLICITLY @MENTIONED IN THIS POST (prioritize having them respond!):\n" +
+                mentionedInPost.joinToString("\n") { c ->
+                    "- ${c.name} (@${c.username}, id=\"${c.id}\"${relationshipDescriptor(c)})"
+                }
+        }
+
+        val promptText = """
+            UNIVERSE DESCRIPTION:
+            $universe
+            
+            Active player: ${userProfile.name} (@${userProfile.username}, bio: "${userProfile.bio}"${playerLoreSuffix(userProfile)}).
+            $postAuthorName (@$postAuthorHandle) posted on the social feed:
+            "${post.textContent}"
+            ${if (postBitmap != null) "They also attached the photo shown above—react naturally to what is visible in the photo too." else ""}
+            $mentionedPostBlock
+            $existingBlock
+            
+            EXISTING ACCOUNTS:
+            $castSummary
+            
+            USER-CREATED ACCOUNTS FOR RELATIONSHIP TRACKING:
+            $userCreatedSummary
+            
+            Generate between $minComments and $maxComments authentic, distinct comments from accounts who fit the UNIVERSE DESCRIPTION, plus a realistic like count (10 to 90).
+            - IMPORTANT: Whenever a USER-CREATED account comments or reacts, match their tone directly to their `relationshipWithUser` title and `-100..+100` score (warm/supportive if positive, skeptical/guarded near 0 or conflicted titles like "Disliked Friend", sharp/hostile if negative).
+            - ACCOUNT-TO-ACCOUNT MENTIONS: Commenters may naturally `@mention` the post author (`@$postAuthorHandle`), other commenters in ALREADY POSTED COMMENTS, each other, or other accounts from EXISTING ACCOUNTS using their exact `@username` handle (e.g., agreeing, teasing, calling someone in, or replying directly to another commenter).
+            - Mix existing accounts (using exact characterId) AND brand-new auto-generated universe accounts (set characterId to null and populate newAccount with isNewsOutlet=false).
+            - Also populate `resultSummary` (1-2 sentences describing how the feed responded), `impactSummary` (concise impact on the user's standing/timeline mood under 240 chars).
+            - For `relationshipImpacts`: ONLY include accounts from USER-CREATED ACCOUNTS above that were genuinely impacted by this post (including any USER-CREATED account `@mentioned` by the player; empty array if none exist or none were impacted). Provide `characterId`, `scoreDelta` (-25 to +25), a fresh random `newTitle` (e.g. "Disliked Friend", "Loyal Cheerleader", "Annoyed Rival"), `sentiment`, and `thought`.
+        """.trimIndent()
+
+        // The post's image is attached only here — comments reacting to that exact post.
+        val jsonText = generateJsonText(
+            prompt = promptText,
+            jsonHint = """{"comments":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"personalityPrompt":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string}],"extraLikes":integer,"resultSummary":string,"impactSummary":string,"relationshipImpacts":[{"characterId":string,"scoreDelta":integer,"newTitle":string,"sentiment":string,"thought":string}]}""",
+            maxTokens = 4096,
+            imageBitmap = postBitmap
+        )
+
+        if (jsonText.isBlank()) {
+            throw IllegalStateException("Model returned an empty response while generating reactions.")
+        }
+
+        val root = JSONObject(jsonText)
+        val extraLikes = root.optInt("extraLikes", 18).coerceIn(3, 120)
+        val commentsArr = root.getJSONArray("comments")
+        val validIds = eligibleCharacters.map { it.id }.toSet()
+        val userCreatedIds = userCreatedList.map { it.id }.toSet()
+        val comments = mutableListOf<GeneratedCommentDraft>()
+
+        for (i in 0 until commentsArr.length()) {
+            parseCommentDraft(commentsArr.getJSONObject(i), validIds)?.let {
+                comments.add(it)
+            }
+        }
+        val resultSummary = root.optString("resultSummary", "").trim()
+        val impactSummary = root.optString("impactSummary", "").trim()
+        val impacts = parseRelationshipImpacts(root.optJSONArray("relationshipImpacts"), userCreatedIds)
+        return GeneratedReactionBatch(
+            extraLikes = extraLikes,
+            comments = comments.take(maxComments),
+            resultSummary = resultSummary,
+            impactSummary = impactSummary,
+            relationshipImpacts = impacts
+        )
+    }
+
+    private fun parseRelationshipImpacts(
+        arr: org.json.JSONArray?,
+        userCreatedIds: Set<String>
+    ): List<RelationshipImpact> {
+        if (arr == null || userCreatedIds.isEmpty()) return emptyList()
+        val seenIds = mutableSetOf<String>()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val charId = obj.optString("characterId", "").trim()
+                if (charId.isBlank() || charId !in userCreatedIds || !seenIds.add(charId)) continue
+                val thought = obj.optString("thought", "").trim()
+                if (thought.isBlank() || thought == "null") continue
+                val delta = obj.optInt("scoreDelta", 0).coerceIn(-35, 35)
+                val newTitle = obj.optString("newTitle", "").trim().takeIf { it != "null" }.orEmpty()
+                val sentiment = obj.optString("sentiment", "Impacted").trim()
+                    .takeIf { it.isNotBlank() && it != "null" } ?: "Impacted"
+                add(
+                    RelationshipImpact(
+                        characterId = charId,
+                        scoreDelta = delta,
+                        newTitle = newTitle,
+                        sentiment = sentiment,
+                        thought = thought
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun generateRandomEvent(
+        userProfile: UserProfileEntity,
+        eligibleCharacters: List<AiCharacterEntity>,
+        recentPosts: List<SocialPostEntity>,
+        recentEvents: List<HistoryEntryEntity>
+    ): RandomEventDraft {
+        val universe = formatUniverseBlock(userProfile.universeDescription)
+        val accountList = eligibleCharacters.take(14).joinToString("\n") { c ->
+            val role = when {
+                c.isNewsAccount -> "News"
+                c.isAutoGenerated -> "Community"
+                else -> "Main Cast"
+            }
+            "- [$role] ${c.name} (@${c.username}): ${c.bio}${loreDescriptor(c.loreDescription)}"
+        }.ifBlank { "(New universe—invent lively locals)" }
+
+        val recentFeed = recentPosts.take(6).joinToString("\n") { p ->
+            "- \"${p.textContent.take(130)}\""
+        }.ifBlank { "(No posts yet)" }
+
+        val pastEventTitles = recentEvents.take(5).joinToString(", ") { "\"${it.title}\"" }
+            .ifBlank { "None yet" }
+
+        val prompt = """
+            Generate a fresh, unexpected random social/world EVENT for the user inside this universe.
+            Active user: ${userProfile.name} (@${userProfile.username}, bio: "${userProfile.bio}"${playerLoreSuffix(userProfile)}).
+            
+            UNIVERSE DESCRIPTION:
+            $universe
+            
+            KEY ACCOUNTS IN UNIVERSE:
+            $accountList
+            
+            RECENT FEED CONTEXT:
+            $recentFeed
+            
+            ALREADY PLAYED EVENTS (do NOT repeat these): $pastEventTitles
+            
+            REQUIREMENTS:
+            - Create 1 compelling random event (`title`, `description`, `involvedNote`) that feels natural and exciting for this specific universe, weaving in player/character origins, abilities, or appearance from their backgroundDescription where relevant.
+            - Provide **exactly 3** distinct `options` (`title`, `description`, `toneHint`) representing meaningfully different ways ${userProfile.name} can respond.
+            - Keep descriptions concise, vivid, and grounded in the universe.
+        """.trimIndent()
+
+        val jsonText = generateJsonText(
+            prompt = prompt,
+            jsonHint = """{"title":string,"description":string,"involvedNote":string,"options":[{"title":string,"description":string,"toneHint":string}]}""",
+            maxTokens = 2048
+        )
+
+        if (jsonText.isBlank()) {
+            throw IllegalStateException("Model returned an empty response while generating an event.")
+        }
+
+        val root = JSONObject(jsonText)
+        val title = root.optString("title", "Unexpected Twist").trim().ifBlank { "Unexpected Twist" }
+        val description = root.optString("description", "").trim()
+        val involvedNote = root.optString("involvedNote", "").trim().takeIf { it != "null" }.orEmpty()
+        val optionsArr = root.optJSONArray("options")
+        val options = mutableListOf<EventOptionSpec>()
+        if (optionsArr != null) {
+            for (i in 0 until optionsArr.length()) {
+                val obj = optionsArr.optJSONObject(i) ?: continue
+                val optTitle = obj.optString("title", "").trim()
+                val optDesc = obj.optString("description", "").trim()
+                val tone = obj.optString("toneHint", "").trim().takeIf { it != "null" }.orEmpty()
+                if (optTitle.isNotBlank()) {
+                    options.add(EventOptionSpec(optTitle, optDesc, tone))
+                }
+            }
+        }
+        while (options.size < 3) {
+            val idx = options.size + 1
+            options.add(
+                EventOptionSpec(
+                    title = when (idx) {
+                        1 -> "Step in directly"
+                        2 -> "Spin it playfully online"
+                        else -> "Hold back & observe"
+                    },
+                    description = "Respond in your own style to see how the community reacts.",
+                    toneHint = if (idx == 1) "Bold" else if (idx == 2) "Clever" else "Cautious"
+                )
+            )
+        }
+        return RandomEventDraft(
+            title = title,
+            description = description.ifBlank { "Something unexpected just rippled across the local timeline." },
+            options = options.take(3),
+            involvedNote = involvedNote
+        )
+    }
+
+    suspend fun resolveEventOutcome(
+        userProfile: UserProfileEntity,
+        eligibleCharacters: List<AiCharacterEntity>,
+        eventTitle: String,
+        eventDescription: String,
+        chosenOption: EventOptionSpec,
+        diceRollEnabled: Boolean,
+        d20Value: Int,
+        previousResultDescription: String? = null
+    ): EventResolutionDraft {
+        val universe = formatUniverseBlock(userProfile.universeDescription)
+        val clampedD20 = d20Value.coerceIn(1, 20)
+        val tier = d20TierLabel(clampedD20)
+        val diceSourceNote = if (diceRollEnabled) {
+            "Randomly rolled d20 = $clampedD20 ($tier)"
+        } else {
+            "User chose outcome d20 = $clampedD20 ($tier)"
+        }
+
+        val accountSummary = eligibleCharacters.take(16).joinToString("\n") { c ->
+            val role = when {
+                c.isUserCreated -> "USER-CREATED"
+                c.isNewsAccount -> "News"
+                c.isAutoGenerated -> "Community"
+                else -> "Starter Cast"
+            }
+            "- [$role] id=\"${c.id}\", ${c.name} (@${c.username}): ${c.personalityPrompt.take(120)}${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+        }.ifBlank { "(Invent universe-native accounts reacting)" }
+
+        val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
+        val userCreatedSummary = if (userCreatedList.isEmpty()) {
+            "(None — return an empty `relationshipImpacts` array.)"
+        } else {
+            userCreatedList.joinToString("\n") { c ->
+                "- id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), currentScore=${c.relationshipScore}/100, currentTitle=\"${c.relationshipTitle}\"${loreDescriptor(c.loreDescription)}"
+            }
+        }
+
+        val regenHint = if (!previousResultDescription.isNullOrBlank()) {
+            "\nREGENERATION REQUEST: Produce a fresh, meaningfully different outcome angle and different account reactions than this previous take:\n\"${previousResultDescription.take(240)}\"\n"
+        } else {
+            ""
+        }
+
+        val prompt = """
+            Resolve an interactive universe EVENT for ${userProfile.name} (@${userProfile.username}${playerLoreSuffix(userProfile)}).
+            
+            UNIVERSE DESCRIPTION:
+            $universe
+            
+            EVENT: "$eventTitle"
+            $eventDescription
+            
+            CHOSEN OPTION: "${chosenOption.title}" (${chosenOption.toneHint})
+            ${chosenOption.description}
+            
+            D20 INFLUENCE: $diceSourceNote
+            - Let the d20 roll strongly shape the outcome:
+              * 1 (Critical Failure): dramatic misfire, awkward backlash, or comedic disaster.
+              * 2–7 (Setback): complication, misunderstanding, or friction with unexpected side effects.
+              * 8–13 (Mixed Twist): partial win with a catch, debate, or intriguing compromise.
+              * 14–19 (Strong Success): smooth payoff, praise, momentum, and positive attention.
+              * 20 (Critical Triumph): unforgettable viral win, major admiration, or game-changing breakthrough.
+            $regenHint
+            ACCOUNTS IN UNIVERSE:
+            $accountSummary
+            
+            USER-CREATED ACCOUNTS FOR RELATIONSHIP TRACKING:
+            $userCreatedSummary
+            
+            Return:
+            - `resultDescription`: 2-4 vivid sentences detailing how the choice + d20 result played out (reflecting existing relationship titles/scores of user-created characters where involved, and optionally referencing/tagging relevant accounts by `@username`).
+            - `impactSummary`: 1-2 sentences describing the lasting social/universe impact (reputation, cast dynamics, buzz).
+            - `shortPopupSummary`: Under 260 characters capturing the gist of the result & impact for a top notification banner.
+            - `relationshipImpacts`: ONLY include USER-CREATED accounts from the tracking list above who were genuinely impacted by this event (empty array if none exist or none were impacted). Provide exact `characterId`, `scoreDelta` (-35 to +35), a fresh random `newTitle` reflecting the updated relationship (e.g. "Disliked Friend", "Shaken Ally", "Sworn Rival", "Ride-or-Die"), `sentiment`, and `thought`.
+        """.trimIndent()
+
+        val jsonText = generateJsonText(
+            prompt = prompt,
+            jsonHint = """{"resultDescription":string,"impactSummary":string,"shortPopupSummary":string,"relationshipImpacts":[{"characterId":string,"scoreDelta":integer,"newTitle":string,"sentiment":string,"thought":string}]}""",
+            maxTokens = 4096
+        )
+
+        if (jsonText.isBlank()) {
+            throw IllegalStateException("Model returned an empty response while resolving the event.")
+        }
+
+        val root = JSONObject(jsonText)
+        val resultDescription = root.optString("resultDescription", "").trim()
+            .ifBlank { "Your decision played out with a $tier ($clampedD20/20) ripple across the timeline." }
+        val impactSummary = root.optString("impactSummary", "").trim()
+            .ifBlank { "The community took notice of how ${chosenOption.title} unfolded." }
+        val shortPopup = root.optString("shortPopupSummary", "").trim()
+            .ifBlank { resultDescription }
+            .take(300)
+        val userCreatedIds = userCreatedList.map { it.id }.toSet()
+        val impacts = parseRelationshipImpacts(root.optJSONArray("relationshipImpacts"), userCreatedIds)
+
+        return EventResolutionDraft(
+            resultDescription = resultDescription,
+            impactSummary = impactSummary,
+            shortPopupSummary = shortPopup,
+            relationshipImpacts = impacts
+        )
+    }
+
+    suspend fun generateThreadReply(
+        userProfile: UserProfileEntity,
+        eligibleCharacters: List<AiCharacterEntity>,
+        allCharacters: List<AiCharacterEntity>,
+        post: SocialPostEntity,
+        existingComments: List<PostCommentEntity>,
+        userReplyText: String,
+        // Only supplied when replying in the thread of a post that has this image.
+        postBitmap: Bitmap? = null
+    ): ThreadReplyResult {
+        val universe = formatUniverseBlock(userProfile.universeDescription)
+        val postAuthor = if (post.isUserAuthor) {
+            "${userProfile.name} (@${userProfile.username})"
+        } else {
+            val c = allCharacters.find { it.id == post.authorId }
+            "${c?.name ?: "Someone"} (@${c?.username ?: "member"}, id=${post.authorId})"
+        }
+
+        val castSummary = if (eligibleCharacters.isEmpty()) {
+            "(No existing accounts—invent 1 to 2 universe commenters via newAccount.)"
+        } else {
+            eligibleCharacters.joinToString("\n") { c ->
+                val kind = when {
+                    c.isUserCreated -> "USER-CREATED"
+                    c.isNewsAccount -> "News Account"
+                    c.isAutoGenerated -> "Community Regular"
+                    else -> "Starter Cast"
+                }
+                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", voice=\"${c.personalityPrompt}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+            }
+        }
+        val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
+        val userCreatedSummary = if (userCreatedList.isEmpty()) {
+            "(None — return empty `relationshipImpacts`)"
+        } else {
+            userCreatedList.joinToString("\n") { c ->
+                "- id=\"${c.id}\", name=\"${c.name}\", currentScore=${c.relationshipScore}/100, currentTitle=\"${c.relationshipTitle}\"${loreDescriptor(c.loreDescription)}"
+            }
+        }
+        val threadHistory = existingComments.takeLast(10).joinToString("\n") { c ->
+            "${c.authorName} (@${c.authorUsername}): ${c.textContent}"
+        }
+
+        val mentionedInReply = extractMentionHandles(userReplyText)
+            .mapNotNull { h ->
+                eligibleCharacters.find { it.username.equals(h, ignoreCase = true) }
+                    ?: allCharacters.find { it.username.equals(h, ignoreCase = true) }
+            }
+        val mentionedReplyBlock = if (mentionedInReply.isEmpty()) {
+            ""
+        } else {
+            "\nACCOUNTS DIRECTLY @MENTIONED IN PLAYER'S REPLY (prioritize having them respond directly!):\n" +
+                mentionedInReply.joinToString("\n") { c ->
+                    "- ${c.name} (@${c.username}, id=\"${c.id}\"${relationshipDescriptor(c)})"
+                }
+        }
+
+        val prompt = """
+            UNIVERSE DESCRIPTION:
+            $universe
+            
+            Active player: ${userProfile.name} (@${userProfile.username}${playerLoreSuffix(userProfile)}).
+            Original post by $postAuthor:
+            "${post.textContent}"
+            ${if (postBitmap != null) "The post includes the attached photo; replies may naturally refer to what is visible in it." else ""}
+            
+            Comment thread so far:
+            $threadHistory
+            
+            ${userProfile.name} (@${userProfile.username}) just replied:
+            "$userReplyText"
+            $mentionedReplyBlock
+            
+            ELIGIBLE EXISTING ACCOUNTS:
+            $castSummary
+            
+            USER-CREATED ACCOUNTS FOR RELATIONSHIP TRACKING:
+            $userCreatedSummary
+            
+            Generate 1 or 2 natural follow-up replies grounded in the UNIVERSE DESCRIPTION (either from the `@mentioned` account above, the original poster if eligible, another existing account via characterId, or a brand-new auto-generated universe commenter via newAccount with isNewsOutlet=false).
+            - If the player `@mentioned` a specific account in their reply, strongly prioritize having that mentioned account reply directly (and they can `@${userProfile.username}` back!).
+            - Accounts may also naturally `@mention` `@${userProfile.username}`, the post author, other commenters in the thread, or other existing accounts by `@username` handle.
+            - Match any USER-CREATED character's reply tone directly to their `relationshipWithUser` title and `-100..+100` score, and respect character/player backstory, abilities, and appearance from `backgroundDescription`.
+            - In `relationshipImpacts`, include any USER-CREATED account whose relationship shifted because of the user's comment or `@mention` (with `scoreDelta` -20..+20, a fresh random `newTitle`, `sentiment`, and `thought`), or empty array if none shifted.
+            Keep replies short and conversational.
+        """.trimIndent()
+
+        val jsonText = generateJsonText(
+            prompt = prompt,
+            jsonHint = """{"comments":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"personalityPrompt":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string}],"relationshipImpacts":[{"characterId":string,"scoreDelta":integer,"newTitle":string,"sentiment":string,"thought":string}]}""",
+            maxTokens = 2048,
+            imageBitmap = postBitmap
+        )
+
+        if (jsonText.isBlank()) return ThreadReplyResult(emptyList(), emptyList())
+        val root = JSONObject(jsonText)
+        val commentsArr = root.getJSONArray("comments")
+        val validIds = eligibleCharacters.map { it.id }.toSet()
+        val replies = mutableListOf<GeneratedCommentDraft>()
+
+        for (i in 0 until commentsArr.length()) {
+            parseCommentDraft(commentsArr.getJSONObject(i), validIds)?.let {
+                replies.add(it)
+            }
+        }
+        val impacts = parseRelationshipImpacts(
+            root.optJSONArray("relationshipImpacts"),
+            userCreatedList.map { it.id }.toSet()
+        )
+        return ThreadReplyResult(replies = replies, relationshipImpacts = impacts)
+    }
+
+    suspend fun generateRelationshipTitleForType(
+        userProfile: UserProfileEntity,
+        character: AiCharacterEntity,
+        titleType: RelationshipTitleType
+    ): String {
+        val universe = formatUniverseBlock(userProfile.universeDescription)
+        val signedScore = if (character.relationshipScore > 0) "+${character.relationshipScore}" else "${character.relationshipScore}"
+        val prompt = """
+            Generate a punchy, memorable 2 to 4 word random relationship title for ${character.name} (@${character.username}) toward ${userProfile.name} (@${userProfile.username}).
+            Universe: $universe
+            Character bio: ${character.bio}
+            Character personality: ${character.personalityPrompt}
+            ${if (character.loreDescription.isNotBlank()) "Character background description: ${character.loreDescription}" else ""}
+            ${if (userProfile.loreDescription.isNotBlank()) "Player background description: ${userProfile.loreDescription}" else ""}
+            Current relationship bar: $signedScore / 100 (previous title: "${character.relationshipTitle}")
+            Requested archetype/type: ${titleType.label}
+            
+            Make the title unmistakably fit "${titleType.label}" with personality/flavor suited to the character and score (e.g., "Chaotic Best Friend", "Disliked Friend", "Petty Art Rival", "Sworn Timeline Nemesis", "Secret Coffee Crush", "Grudging Ally").
+            Return only the title in JSON.
+        """.trimIndent()
+
+        val jsonText = generateJsonText(
+            prompt = prompt,
+            jsonHint = """{"title":string}""",
+            maxTokens = 256
+        )
+
+        val parsed = runCatching {
+            JSONObject(jsonText).optString("title", "").trim()
+        }.getOrDefault("").ifBlank { jsonText.trim().trim('"') }
+        return parsed.takeIf { it.isNotBlank() && it != "null" } ?: titleType.label
+    }
+
+    suspend fun streamDirectMessageReply(
+        userProfile: UserProfileEntity,
+        character: AiCharacterEntity,
+        otherAccounts: List<AiCharacterEntity> = emptyList(),
+        recentMessages: List<DirectMessageEntity>,
+        userMessage: String,
+        onPartialText: (String) -> Unit
+    ): String {
+        val universe = formatUniverseBlock(userProfile.universeDescription)
+        val relationshipBlock = if (character.isUserCreated) {
+            val signed = if (character.relationshipScore > 0) "+${character.relationshipScore}" else "${character.relationshipScore}"
+            """
+            Your current relationship with ${userProfile.name}:
+            - Title: "${character.relationshipTitle}"
+            - Score: $signed / 100 (scale from -100 hostile/enemy to 0 neutral to +100 deeply loyal/close)
+            Let BOTH your relationship title and score strongly shape your tone, warmth, snark, distance, affection, or hostility toward ${userProfile.name}!
+            """.trimIndent()
+        } else {
+            ""
+        }
+        val otherAccountsBlock = if (otherAccounts.isEmpty()) {
+            ""
+        } else {
+            val lines = otherAccounts.take(12).joinToString("\n") { other ->
+                "- ${other.name} (@${other.username}): ${other.bio.take(90)}"
+            }
+            "\nOTHER ACCOUNTS YOU KNOW IN THIS UNIVERSE:\n$lines"
+        }
+
+        val systemInstruction = """
+            UNIVERSE DESCRIPTION:
+            $universe
+            
+            You are ${character.name} (@${character.username}), living in the universe above and chatting in a private social media DM.
+            Your bio: "${character.bio}"
+            Your personality & voice: ${character.personalityPrompt}
+            ${if (character.loreDescription.isNotBlank()) "Your factual background description (origin, abilities, appearance): \"${character.loreDescription}\"" else ""}
+            
+            You are chatting with ${userProfile.name} (@${userProfile.username}).
+            Their bio: "${userProfile.bio}"
+            ${if (userProfile.loreDescription.isNotBlank()) "Their factual background description (origin, abilities, appearance): \"${userProfile.loreDescription}\"" else ""}
+            $relationshipBlock
+            $otherAccountsBlock
+            
+            Rules:
+            - Stay completely in character as ${character.name} within this universe.
+            - You can naturally `@mention` or talk about other known accounts using their `@username` handle (especially if the player mentions them or timeline drama connects to them).
+            - Reply naturally like real direct messages—concise (1 to 4 short sentences), expressive, personal, never breaking character or mentioning AI/prompts.
+        """.trimIndent()
+
+        val history = recentMessages.takeLast(16).map { msg ->
+            BeaverChatMessage(
+                role = if (msg.isFromUser) "user" else "assistant",
+                content = msg.textContent
+            )
+        }
+
+        val replyText = streamChatReply(
+            messages = listOf(BeaverChatMessage("system", systemInstruction)) +
+                history +
+                BeaverChatMessage("user", userMessage),
+            onPartialText = onPartialText
+        )
+
+        if (replyText.isBlank()) {
+            throw IllegalStateException("Model returned an empty reply.")
+        }
+        return replyText
+    }
+
+    suspend fun generateProactiveDm(
+        userProfile: UserProfileEntity,
+        candidates: List<AiCharacterEntity>,
+        recentPosts: List<SocialPostEntity>,
+        recentComments: List<PostCommentEntity>,
+        recentEvents: List<HistoryEntryEntity>,
+        recentMessagesByChar: Map<String, List<DirectMessageEntity>>,
+        triggerContext: String
+    ): ProactiveDmDraft {
+        if (candidates.isEmpty()) {
+            throw IllegalStateException("No eligible accounts are available to send a proactive DM.")
+        }
+        val universe = formatUniverseBlock(userProfile.universeDescription)
+        val shuffledCandidates = candidates.shuffled().take(10)
+
+        val candidateBlock = shuffledCandidates.joinToString("\n") { c ->
+            val kind = when {
+                c.isUserCreated -> "USER-CREATED"
+                c.isAutoGenerated -> "Community Regular"
+                else -> "Starter Cast"
+            }
+            val lastMsgs = recentMessagesByChar[c.id].orEmpty().takeLast(2)
+            val dmNote = if (lastMsgs.isEmpty()) {
+                ", dmHistory=\"No DMs yet — first time messaging\""
+            } else {
+                val joined = lastMsgs.joinToString(" | ") { m ->
+                    val sender = if (m.isFromUser) "Player" else c.name
+                    "$sender: ${m.textContent.take(80)}"
+                }
+                ", recentDmSnippet=\"${joined.replace("\"", "'")}\""
+            }
+            "- [$kind] id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), bio=\"${c.bio}\", voice=\"${c.personalityPrompt}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}$dmNote"
+        }
+
+        val playerPosts = recentPosts.filter { it.isUserAuthor }.take(4)
+        val playerPostsBlock = if (playerPosts.isEmpty()) {
+            "(Player hasn't posted yet)"
+        } else {
+            playerPosts.joinToString("\n") { p ->
+                "- \"${p.textContent.take(160)}\" (${p.likeCount} likes${p.trendingTag?.let { ", #$it" } ?: ""})"
+            }
+        }
+
+        val playerComments = recentComments.filter { it.isUserAuthor }.takeLast(5)
+        val playerCommentsBlock = if (playerComments.isEmpty()) {
+            "(No recent comments from player)"
+        } else {
+            playerComments.joinToString("\n") { cm ->
+                "- \"${cm.textContent.take(140)}\""
+            }
+        }
+
+        val eventsBlock = if (recentEvents.isEmpty()) {
+            "(No recent events yet)"
+        } else {
+            recentEvents.take(4).joinToString("\n") { ev ->
+                "- \"${ev.title}\" (Choice: \"${ev.selectedOptionLabel}\", d20=${ev.d20Value}): ${ev.resultDescription.take(150)} | Impact: ${ev.impactSummary.take(120)}"
+            }
+        }
+
+        val timelineFeedBlock = recentPosts.filter { !it.isUserAuthor }.take(5).joinToString("\n") { p ->
+            "- \"${p.textContent.take(120)}\""
+        }.ifBlank { "(Quiet feed)" }
+
+        val prompt = """
+            Choose ONE account from CANDIDATE ACCOUNTS to proactively DM the player FIRST right now.
+            Trigger moment: $triggerContext
+            
+            UNIVERSE DESCRIPTION:
+            $universe
+            
+            PLAYER PROFILE:
+            - Name: ${userProfile.name} (@${userProfile.username})
+            - Bio (public): "${userProfile.bio}"
+            - Description (backstory, abilities, appearance): "${userProfile.loreDescription.ifBlank { "(None specified)" }}"
+            
+            CANDIDATE ACCOUNTS:
+            $candidateBlock
+            
+            WHAT THE PLAYER HAS DONE RECENTLY:
+            Recent player posts:
+            $playerPostsBlock
+            
+            Recent player replies:
+            $playerCommentsBlock
+            
+            Recent resolved universe events:
+            $eventsBlock
+            
+            Recent timeline buzz:
+            $timelineFeedBlock
+            
+            INSTRUCTIONS:
+            - Pick ONE fitting account from CANDIDATE ACCOUNTS (prefer variety—do not pick someone just to repeat their recentDmSnippet; if they have a strong or shifting relationship, bio/description hook, or relevant ability/origin, pick them!).
+            - Write a natural, unprompted first DM (`messageText`, 1 to 3 short sentences) sent TO ${userProfile.name}:
+              * Ask a specific question, follow up on something the player posted/commented/chose in an event, OR bring up something tied to their bio+description (backstory, abilities, appearance) and the universe.
+              * Strongly reflect the sender's `relationshipWithUser` title and `-100..+100` score (e.g., affectionate/hyped for friends/crushes, playful/snarky for rivals/frenemies, sharp/suspicious/confrontational for enemies/nemeses, curious icebreaker for acquaintances).
+              * You can naturally `@mention` other accounts from CANDIDATE ACCOUNTS using their `@username` handle when asking about mutuals, gossip, or recent timeline moments.
+              * Keep it conversational like a real text/DM—never robotic or meta.
+        """.trimIndent()
+
+        val jsonText = generateJsonText(
+            prompt = prompt,
+            jsonHint = """{"characterId":string,"messageText":string}""",
+            maxTokens = 1024
+        )
+
+        if (jsonText.isBlank()) {
+            throw IllegalStateException("Model returned an empty response while generating proactive DM.")
+        }
+
+        val root = JSONObject(jsonText)
+        val validIds = shuffledCandidates.map { it.id }.toSet()
+        val chosenId = root.optString("characterId", "").trim()
+            .takeIf { it in validIds } ?: shuffledCandidates.first().id
+        val messageText = root.optString("messageText", "").trim()
+        if (messageText.isBlank() || messageText == "null") {
+            throw IllegalStateException("Model returned an empty proactive DM message.")
+        }
+
+        return ProactiveDmDraft(
+            characterId = chosenId,
+            messageText = messageText
+        )
+    }
+
+    suspend fun generateCharacterImageForPost(
+        character: AiCharacterEntity,
+        characterAvatarBitmap: Bitmap?,
+        scenePrompt: String,
+        universeDescription: String
+    ): Bitmap {
+        val universe = formatUniverseBlock(universeDescription)
+        val loreSnippet = character.loreDescription.trim()
+            .takeIf { it.isNotBlank() }
+            ?.let { " Character appearance, abilities & background details: $it." }
+            .orEmpty()
+        // AI Horde is text-to-image: there is no reference-portrait input, so a
+        // character with an avatar is described from their bio/lore instead of
+        // being matched to the reference photo. The avatar bitmap parameter is
+        // kept for call-site compatibility but is no longer sent anywhere.
+        val prompt = if (character.isNewsAccount) {
+            "Realistic editorial photojournalism image accompanying a news report by ${character.name} (${character.bio}). " +
+                "Universe setting: $universe. " +
+                "Scene: $scenePrompt. Candid news photography, authentic lighting, no text overlays, banners, or watermarks."
+        } else if (characterAvatarBitmap != null) {
+            "Candid natural lifestyle photograph for a social media post featuring ${character.name} (${character.bio}). " +
+                "Universe setting: $universe.$loreSnippet " +
+                "Show this same person naturally in this new scene: $scenePrompt. " +
+                "Natural lighting, realistic photography, editorial social feed quality, no text overlays or watermarks."
+        } else {
+            "Candid natural lifestyle photograph for a social media post by ${character.name} (${character.bio}). " +
+                "Universe setting: $universe.$loreSnippet " +
+                "Scene: $scenePrompt. Natural lighting, realistic photography, no text overlays."
+        }
+
+        return aiHordeClient.generateImage(
+            prompt = prompt,
+            width = 640,
+            height = 640,
+            timeoutMs = 300_000L
+        )
+    }
+
+    suspend fun generateCharacterPortrait(
+        name: String,
+        bio: String,
+        personality: String,
+        loreDescription: String,
+        visualStyleHint: String,
+        universeDescription: String
+    ): Bitmap {
+        val universe = formatUniverseBlock(universeDescription)
+        val prompt = """
+            Editorial candid portrait photograph of $name for a social media profile avatar.
+            Universe setting: $universe
+            Bio context: $bio
+            Vibe: $personality
+            ${if (loreDescription.isNotBlank()) "Character background, appearance & abilities description: $loreDescription" else ""}
+            Visual details: ${visualStyleHint.ifBlank { "soft natural lighting, shallow depth of field, authentic warm expression matching the universe" }}
+            Square headshot/bust portrait, crisp natural photography, no text or borders.
+        """.trimIndent()
+
+        return aiHordeClient.generateImage(
+            prompt = prompt,
+            width = 640,
+            height = 640,
+            timeoutMs = 240_000L
+        )
+    }
+}

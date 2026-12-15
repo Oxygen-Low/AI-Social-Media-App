@@ -1,0 +1,1456 @@
+package com.example.data
+
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Log
+import com.example.ai.AutoAccountSpec
+import com.example.ai.RelationshipImpact
+import com.example.ai.SocialAiService
+import com.example.data.local.AccountThought
+import com.example.data.local.AiCharacterEntity
+import com.example.data.local.DEFAULT_UNIVERSE_DESCRIPTION
+import com.example.data.local.DirectMessageEntity
+import com.example.data.local.EventOptionSpec
+import com.example.data.local.GenerationProgress
+import com.example.data.local.GlobalSettings
+import com.example.data.local.HistoryEntryEntity
+import com.example.data.local.HistoryEntryType
+import com.example.data.local.HistoryJsonCodec
+import com.example.data.local.ImageStatus
+import com.example.data.local.LocalMediaStore
+import com.example.data.local.AiSocialMediaDao
+import com.example.data.local.PhotoGenMode
+import com.example.data.local.PostCommentEntity
+import com.example.data.local.PreferencesRepository
+import com.example.data.local.RandomEventDraft
+import com.example.data.local.RelationshipTitleType
+import com.example.data.local.SaveSlotEntity
+import com.example.data.local.SeedInitializer
+import com.example.data.local.SlotSnapshotCodec
+import com.example.data.local.SocialPostEntity
+import com.example.data.local.UserProfileEntity
+import com.example.data.local.WorkspaceSnapshot
+import com.example.data.local.d20TierLabel
+import com.example.ui.theme.AppThemeOption
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import java.util.UUID
+import kotlin.random.Random
+
+private const val TAG = "AiSocialMediaRepository"
+private const val MAX_RETAINED_AUTO_ACCOUNTS = 12
+
+enum class NewSlotMode {
+    CLONE_CURRENT,
+    FRESH_STARTER,
+    BLANK_SLATE
+}
+
+data class PublishPostOutcome(
+    val postId: String,
+    val historyEntry: HistoryEntryEntity,
+    val bannerPreview: String
+)
+
+data class ResolvedEventOutcome(
+    val entry: HistoryEntryEntity,
+    val shortPopupSummary: String
+)
+
+private data class CommentTopUpPlan(
+    val post: SocialPostEntity,
+    val author: AiCharacterEntity,
+    val minNeeded: Int,
+    val maxNeeded: Int,
+    val existingTexts: List<String>
+)
+
+data class ProactiveDmOutcome(
+    val character: AiCharacterEntity,
+    val message: DirectMessageEntity
+)
+
+class AiSocialMediaRepository(
+    private val dao: AiSocialMediaDao,
+    private val mediaStore: LocalMediaStore,
+    private val preferences: PreferencesRepository,
+    private val aiService: SocialAiService
+) {
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // --- Generation progress + background image queue -------------------------
+    // Text generation drives the loading card; once it finishes the card goes
+    // away (isTextPhase=false) while queued post images keep generating in
+    // backgroundScope and their posts show their position in imageQueue.
+
+    private val generationProgressLock = Any()
+    private val _generationProgress = MutableStateFlow<GenerationProgress?>(null)
+    val generationProgress: StateFlow<GenerationProgress?> = _generationProgress.asStateFlow()
+
+    private val imageQueueLock = Any()
+    private val imageQueue = mutableListOf<String>()
+    private val _imageQueuePositions = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val imageQueuePositions: StateFlow<Map<String, Int>> = _imageQueuePositions.asStateFlow()
+
+    private fun setGenerationProgress(progress: GenerationProgress?) {
+        synchronized(generationProgressLock) {
+            _generationProgress.value = progress
+        }
+    }
+
+    private fun updateGenerationProgress(transform: (GenerationProgress) -> GenerationProgress) {
+        synchronized(generationProgressLock) {
+            val current = _generationProgress.value ?: return
+            _generationProgress.value = transform(current)
+        }
+    }
+
+    /** Text-only runs (events) end here; feed pulses clear via their image phase. */
+    private fun finishTextGenerationProgress() {
+        synchronized(generationProgressLock) {
+            val current = _generationProgress.value ?: return
+            if (current.imagesTotal == 0 || current.imagesDone >= current.imagesTotal) {
+                _generationProgress.value = null
+            }
+        }
+    }
+
+    private fun onPostImageFinished() {
+        synchronized(generationProgressLock) {
+            val current = _generationProgress.value ?: return
+            val updated = current.copy(
+                imagesDone = (current.imagesDone + 1).coerceAtMost(
+                    maxOf(current.imagesTotal, current.imagesDone + 1)
+                )
+            )
+            _generationProgress.value =
+                if (!updated.isTextPhase && updated.imagesTotal > 0 &&
+                    updated.imagesDone >= updated.imagesTotal
+                ) {
+                    null
+                } else {
+                    updated
+                }
+        }
+    }
+
+    private fun enqueuePostImage(postId: String) {
+        synchronized(imageQueueLock) {
+            if (postId !in imageQueue) {
+                imageQueue += postId
+                _imageQueuePositions.value =
+                    imageQueue.mapIndexed { index, id -> id to (index + 1) }.toMap()
+            }
+        }
+    }
+
+    private fun dequeuePostImage(postId: String) {
+        synchronized(imageQueueLock) {
+            if (imageQueue.remove(postId)) {
+                _imageQueuePositions.value =
+                    imageQueue.mapIndexed { index, id -> id to (index + 1) }.toMap()
+            }
+        }
+    }
+
+    val userProfile: Flow<UserProfileEntity?> = dao.observeUserProfile()
+    val characters: Flow<List<AiCharacterEntity>> = dao.observeAllCharacters()
+    val posts: Flow<List<SocialPostEntity>> = dao.observeAllPosts()
+    val allComments: Flow<List<PostCommentEntity>> = dao.observeAllComments()
+    val allMessages: Flow<List<DirectMessageEntity>> = dao.observeAllMessages()
+    val historyEntries: Flow<List<HistoryEntryEntity>> = dao.observeAllHistoryEntries()
+    val saveSlots: Flow<List<SaveSlotEntity>> = dao.observeAllSaveSlots()
+    val globalSettings: Flow<GlobalSettings> = preferences.globalSettings
+    val activeTheme: Flow<AppThemeOption> = preferences.activeTheme
+    val activeSlotId: Flow<String?> = preferences.activeSlotId
+    val hasCompletedOnboarding: Flow<Boolean> = preferences.hasCompletedOnboarding
+
+    fun observeCharacter(characterId: String): Flow<AiCharacterEntity?> =
+        dao.observeCharacter(characterId)
+
+    fun observePost(postId: String): Flow<SocialPostEntity?> =
+        dao.observePost(postId)
+
+    fun observeCommentsForPost(postId: String): Flow<List<PostCommentEntity>> =
+        dao.observeCommentsForPost(postId)
+
+    fun observeMessagesForCharacter(characterId: String): Flow<List<DirectMessageEntity>> =
+        dao.observeMessagesForCharacter(characterId)
+
+    suspend fun ensureSeeded() {
+        SeedInitializer.ensureSeeded(dao, mediaStore, preferences)
+    }
+
+    suspend fun setTheme(theme: AppThemeOption) {
+        preferences.setTheme(theme)
+    }
+
+    suspend fun setPhotoGenMode(mode: PhotoGenMode) {
+        preferences.setPhotoGenMode(mode)
+    }
+
+    suspend fun setAutoReactionsEnabled(enabled: Boolean) {
+        preferences.setAutoReactionsEnabled(enabled)
+    }
+
+    suspend fun setProactiveDmsEnabled(enabled: Boolean) {
+        preferences.setProactiveDmsEnabled(enabled)
+    }
+
+    suspend fun setConfirmBeforeSwitchingSaves(enabled: Boolean) {
+        preferences.setConfirmBeforeSwitchingSaves(enabled)
+    }
+
+    suspend fun setShowTrendingTags(enabled: Boolean) {
+        preferences.setShowTrendingTags(enabled)
+    }
+
+    suspend fun setAutoCheckForUpdates(enabled: Boolean) {
+        preferences.setAutoCheckForUpdates(enabled)
+    }
+
+    suspend fun setDismissedUpdateVersionCode(versionCode: Int) {
+        preferences.setDismissedUpdateVersionCode(versionCode)
+    }
+
+    suspend fun setBeaverNetApiKey(apiKey: String) {
+        preferences.setBeaverNetApiKey(apiKey)
+    }
+
+    suspend fun setHordeApiKey(apiKey: String) {
+        preferences.setHordeApiKey(apiKey)
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        preferences.setOnboardingCompleted(completed)
+    }
+
+    suspend fun savePickedImage(uri: Uri, prefix: String): String? {
+        return mediaStore.saveUri(uri, prefix)
+    }
+
+    suspend fun saveBitmap(bitmap: Bitmap, prefix: String): String {
+        return mediaStore.saveBitmap(bitmap, prefix)
+    }
+
+    suspend fun updateUserProfile(
+        name: String,
+        username: String,
+        bio: String,
+        loreDescription: String,
+        avatarPath: String?
+    ) {
+        val existing = dao.getUserProfileOnce()
+        val cleanName = name.trim().ifBlank { "User" }
+        val cleanHandle = sanitizeUsername(username)
+        val cleanBio = bio.trim()
+        val cleanLore = loreDescription.trim()
+        dao.upsertUserProfile(
+            UserProfileEntity(
+                id = 1,
+                name = cleanName,
+                username = cleanHandle,
+                bio = cleanBio,
+                avatarPath = avatarPath,
+                universeDescription = existing?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION,
+                loreDescription = cleanLore,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun updateUniverseDescription(universeDescription: String) {
+        val existing = dao.getUserProfileOnce()
+        val cleanUniverse = universeDescription.trim().ifBlank { DEFAULT_UNIVERSE_DESCRIPTION }
+        val updatedUser = (existing ?: UserProfileEntity(
+            id = 1,
+            name = "Alex Rivera",
+            username = "alex.rivera",
+            bio = "Collecting quiet mornings, good playlists, and candid moments."
+        )).copy(
+            universeDescription = cleanUniverse,
+            updatedAt = System.currentTimeMillis()
+        )
+        dao.upsertUserProfile(updatedUser)
+
+        val currentSlotId = preferences.activeSlotId.first()
+        if (!currentSlotId.isNullOrBlank()) {
+            val slot = dao.getSaveSlotOnce(currentSlotId)
+            if (slot != null && !slot.isEmpty) {
+                dao.upsertSaveSlot(slot.copy(universeDescription = cleanUniverse))
+            }
+        }
+    }
+
+    suspend fun upsertCharacter(
+        existingId: String?,
+        name: String,
+        username: String,
+        bio: String,
+        personalityPrompt: String,
+        loreDescription: String,
+        avatarPath: String?,
+        accentIndex: Int
+    ): AiCharacterEntity {
+        val id = existingId ?: "char_${UUID.randomUUID().toString().take(8)}"
+        val existing = if (existingId != null) dao.getCharacterOnce(existingId) else null
+        val cleanName = name.trim().ifBlank { "New AI Social Media" }
+        val cleanHandle = sanitizeUsername(username.ifBlank { cleanName })
+        val entity = AiCharacterEntity(
+            id = id,
+            name = cleanName,
+            username = cleanHandle,
+            bio = bio.trim(),
+            personalityPrompt = personalityPrompt.trim().ifBlank {
+                "Friendly, expressive, and engaged social media creator."
+            },
+            loreDescription = loreDescription.trim(),
+            avatarPath = avatarPath,
+            accentIndex = accentIndex,
+            followerCount = existing?.followerCount ?: (850..5200).random(),
+            isFollowing = existing?.isFollowing ?: true,
+            isAutoGenerated = existing?.isAutoGenerated ?: false,
+            isRetained = existing?.isRetained ?: true,
+            isNewsAccount = existing?.isNewsAccount ?: false,
+            isUserCreated = existing?.isUserCreated ?: true,
+            relationshipScore = existing?.relationshipScore ?: 0,
+            relationshipTitle = existing?.relationshipTitle ?: "New Acquaintance",
+            createdAt = existing?.createdAt ?: System.currentTimeMillis()
+        )
+        dao.upsertCharacter(entity)
+        return entity
+    }
+
+    suspend fun deleteCharacter(characterId: String) {
+        dao.deletePostsByCharacter(characterId)
+        dao.deleteMessagesForCharacter(characterId)
+        dao.deleteCharacterById(characterId)
+    }
+
+    suspend fun generateCharacterPortrait(
+        name: String,
+        bio: String,
+        personality: String,
+        loreDescription: String,
+        visualHint: String
+    ): String {
+        val universe = dao.getUserProfileOnce()?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION
+        val bitmap = aiService.generateCharacterPortrait(
+            name = name,
+            bio = bio,
+            personality = personality,
+            loreDescription = loreDescription,
+            visualStyleHint = visualHint,
+            universeDescription = universe
+        )
+        return mediaStore.saveBitmap(bitmap, "portrait")
+    }
+
+    suspend fun toggleLikePost(postId: String) {
+        val post = dao.getPostOnce(postId) ?: return
+        val nowLiked = !post.isLikedByUser
+        dao.updatePost(
+            post.copy(
+                isLikedByUser = nowLiked,
+                likeCount = (post.likeCount + if (nowLiked) 1 else -1).coerceAtLeast(0)
+            )
+        )
+    }
+
+    suspend fun toggleRepost(postId: String) {
+        val post = dao.getPostOnce(postId) ?: return
+        val nowReposted = !post.isRepostedByUser
+        dao.updatePost(
+            post.copy(
+                isRepostedByUser = nowReposted,
+                repostCount = (post.repostCount + if (nowReposted) 1 else -1).coerceAtLeast(0)
+            )
+        )
+    }
+
+    suspend fun deletePost(postId: String) {
+        val post = dao.getPostOnce(postId)
+        val path = post?.imagePath
+        if (!path.isNullOrBlank()) {
+            val stillReferencedInSlots = dao.getAllSaveSlotsOnce().any { slot ->
+                !slot.isEmpty && slot.snapshotJson.contains(path)
+            }
+            if (!stillReferencedInSlots) {
+                mediaStore.deleteFile(path)
+            }
+        }
+        dao.deleteCommentsForPost(postId)
+        dao.deletePostById(postId)
+    }
+
+    // --- Save Slot Operations ---
+
+    private suspend fun captureCurrentSnapshot(): WorkspaceSnapshot {
+        val user = dao.getUserProfileOnce()
+        val chars = dao.getAllCharactersOnce()
+        val posts = dao.getAllPostsOnce()
+        val comments = dao.getAllCommentsOnce()
+        val messages = dao.getAllMessagesOnce()
+        val history = dao.getAllHistoryEntriesOnce()
+        val theme = preferences.activeTheme.first()
+        return WorkspaceSnapshot(
+            userProfile = user,
+            characters = chars,
+            posts = posts,
+            comments = comments,
+            messages = messages,
+            historyEntries = history,
+            themeName = theme.name
+        )
+    }
+
+    suspend fun saveCurrentToSlot(
+        slotId: String,
+        titleOverride: String? = null,
+        notesOverride: String? = null
+    ): SaveSlotEntity? {
+        val existing = dao.getSaveSlotOnce(slotId) ?: return null
+        val snapshot = captureCurrentSnapshot()
+        val now = System.currentTimeMillis()
+        val resolvedTitle = titleOverride?.trim()?.takeIf { it.isNotBlank() }
+            ?: if (existing.isEmpty && existing.title.startsWith("Save Slot")) {
+                "Timeline ${existing.slotNumber}"
+            } else {
+                existing.title
+            }
+        val updated = existing.copy(
+            title = resolvedTitle,
+            notes = notesOverride?.trim() ?: existing.notes,
+            universeDescription = snapshot.userProfile?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION,
+            isEmpty = false,
+            previewUserName = snapshot.userProfile?.name ?: "User",
+            previewUserUsername = snapshot.userProfile?.username ?: "user",
+            previewUserAvatarPath = snapshot.userProfile?.avatarPath,
+            characterCount = snapshot.characters.count { !it.isAutoGenerated && !it.isNewsAccount },
+            postCount = snapshot.posts.size,
+            messageCount = snapshot.messages.size,
+            themeName = snapshot.themeName,
+            snapshotJson = SlotSnapshotCodec.encode(snapshot),
+            updatedAt = now
+        )
+        dao.upsertSaveSlot(updated)
+        preferences.setActiveSlotId(slotId)
+        return updated
+    }
+
+    suspend fun loadSlot(slotId: String): SaveSlotEntity {
+        val slot = dao.getSaveSlotOnce(slotId)
+            ?: throw IllegalStateException("Save slot not found.")
+        if (slot.isEmpty || slot.snapshotJson.isBlank()) {
+            throw IllegalStateException("This save slot is empty.")
+        }
+        val snapshot = SlotSnapshotCodec.decode(slot.snapshotJson)
+        dao.replaceWorkspace(snapshot)
+        // Themes and preferences are global settings—never overwrite activeTheme on load.
+        preferences.setActiveSlotId(slotId)
+        return slot
+    }
+
+    suspend fun startFreshInSlot(
+        slotId: String,
+        title: String,
+        notes: String,
+        universeDescription: String,
+        mode: NewSlotMode
+    ): SaveSlotEntity {
+        val existing = dao.getSaveSlotOnce(slotId)
+            ?: throw IllegalStateException("Save slot not found.")
+        val currentUser = dao.getUserProfileOnce()
+        val currentTheme = preferences.activeTheme.first()
+        val cleanUniverse = universeDescription.trim().ifBlank {
+            currentUser?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION
+        }
+
+        val snapshot = when (mode) {
+            NewSlotMode.CLONE_CURRENT -> {
+                val base = captureCurrentSnapshot()
+                if (universeDescription.isNotBlank() && base.userProfile != null) {
+                    base.copy(userProfile = base.userProfile.copy(universeDescription = cleanUniverse))
+                } else {
+                    base
+                }
+            }
+            NewSlotMode.FRESH_STARTER -> SeedInitializer.createStarterSnapshot(
+                mediaStore = mediaStore,
+                existingUser = currentUser,
+                universeDescription = cleanUniverse,
+                themeName = currentTheme.name
+            )
+            NewSlotMode.BLANK_SLATE -> WorkspaceSnapshot(
+                userProfile = (currentUser ?: UserProfileEntity(
+                    id = 1,
+                    name = "Alex Rivera",
+                    username = "alex.rivera",
+                    bio = "Fresh timeline."
+                )).copy(universeDescription = cleanUniverse),
+                characters = emptyList(),
+                posts = emptyList(),
+                comments = emptyList(),
+                messages = emptyList(),
+                themeName = currentTheme.name
+            )
+        }
+
+        dao.replaceWorkspace(snapshot)
+        val now = System.currentTimeMillis()
+        val updated = existing.copy(
+            title = title.trim().ifBlank { "Timeline ${existing.slotNumber}" },
+            notes = notes.trim(),
+            universeDescription = snapshot.userProfile?.universeDescription ?: cleanUniverse,
+            isEmpty = false,
+            previewUserName = snapshot.userProfile?.name ?: "User",
+            previewUserUsername = snapshot.userProfile?.username ?: "user",
+            previewUserAvatarPath = snapshot.userProfile?.avatarPath,
+            characterCount = snapshot.characters.count { !it.isAutoGenerated && !it.isNewsAccount },
+            postCount = snapshot.posts.size,
+            messageCount = snapshot.messages.size,
+            themeName = snapshot.themeName,
+            snapshotJson = SlotSnapshotCodec.encode(snapshot),
+            updatedAt = now
+        )
+        dao.upsertSaveSlot(updated)
+        preferences.setActiveSlotId(slotId)
+        return updated
+    }
+
+    suspend fun createNewSlot(
+        title: String,
+        notes: String,
+        universeDescription: String,
+        mode: NewSlotMode
+    ): SaveSlotEntity {
+        val allSlots = dao.getAllSaveSlotsOnce()
+        val nextNumber = (allSlots.maxOfOrNull { it.slotNumber } ?: 0) + 1
+        val id = "slot_${UUID.randomUUID().toString().take(8)}"
+        val blankSlot = SaveSlotEntity(
+            id = id,
+            slotNumber = nextNumber,
+            title = title.trim().ifBlank { "Timeline $nextNumber" },
+            notes = notes.trim(),
+            universeDescription = universeDescription.trim().ifBlank { DEFAULT_UNIVERSE_DESCRIPTION },
+            isEmpty = true
+        )
+        dao.upsertSaveSlot(blankSlot)
+        return startFreshInSlot(id, blankSlot.title, blankSlot.notes, universeDescription, mode)
+    }
+
+    suspend fun renameSlot(slotId: String, newTitle: String, newNotes: String) {
+        val slot = dao.getSaveSlotOnce(slotId) ?: return
+        dao.upsertSaveSlot(
+            slot.copy(
+                title = newTitle.trim().ifBlank { slot.title },
+                notes = newNotes.trim(),
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun duplicateSlot(sourceSlotId: String): SaveSlotEntity? {
+        val source = dao.getSaveSlotOnce(sourceSlotId) ?: return null
+        if (source.isEmpty) return null
+        val allSlots = dao.getAllSaveSlotsOnce()
+        val nextNumber = (allSlots.maxOfOrNull { it.slotNumber } ?: 0) + 1
+        val copy = source.copy(
+            id = "slot_${UUID.randomUUID().toString().take(8)}",
+            slotNumber = nextNumber,
+            title = "${source.title} (Copy)",
+            updatedAt = System.currentTimeMillis()
+        )
+        dao.upsertSaveSlot(copy)
+        return copy
+    }
+
+    suspend fun deleteOrClearSlot(slotId: String) {
+        val allSlots = dao.getAllSaveSlotsOnce()
+        val target = allSlots.find { it.id == slotId } ?: return
+        val currentActive = preferences.activeSlotId.first()
+        if (allSlots.size <= 3 && target.slotNumber <= 3) {
+            dao.upsertSaveSlot(
+                SaveSlotEntity(
+                    id = target.id,
+                    slotNumber = target.slotNumber,
+                    title = "Save Slot ${target.slotNumber}",
+                    notes = "",
+                    isEmpty = true,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        } else {
+            dao.deleteSaveSlotById(slotId)
+        }
+        if (currentActive == slotId) {
+            val fallback = dao.getAllSaveSlotsOnce().firstOrNull { !it.isEmpty }?.id
+            preferences.setActiveSlotId(fallback)
+        }
+    }
+
+    // --- AI Feed, Auto-Generated Accounts & Interaction Operations ---
+
+    private suspend fun resolveOrCreateAccount(
+        characterId: String?,
+        autoSpec: AutoAccountSpec?,
+        eligiblePool: MutableList<AiCharacterEntity>
+    ): AiCharacterEntity? {
+        if (!characterId.isNullOrBlank()) {
+            eligiblePool.find { it.id == characterId }?.let { return it }
+        }
+        if (autoSpec == null) return eligiblePool.randomOrNull()
+
+        val cleanHandle = sanitizeUsername(autoSpec.username.ifBlank { autoSpec.name })
+        eligiblePool.find { it.username.equals(cleanHandle, ignoreCase = true) }?.let { return it }
+
+        val isNews = autoSpec.isNewsOutlet
+        // News accounts persist in the universe; regular auto-generated accounts sometimes stay
+        // (isRetained = true) and sometimes never post/comment again (isRetained = false).
+        val staysInWorld = if (isNews) true else Random.nextFloat() < 0.45f
+        val newAccount = AiCharacterEntity(
+            id = if (isNews) {
+                "news_${UUID.randomUUID().toString().take(8)}"
+            } else {
+                "auto_${UUID.randomUUID().toString().take(8)}"
+            },
+            name = autoSpec.name,
+            username = cleanHandle,
+            bio = autoSpec.bio,
+            personalityPrompt = autoSpec.personalityPrompt,
+            avatarPath = null,
+            accentIndex = (0..4).random(),
+            followerCount = if (isNews) (8500..45000).random() else (45..2400).random(),
+            isFollowing = isNews,
+            isAutoGenerated = !isNews,
+            isRetained = staysInWorld,
+            isNewsAccount = isNews,
+            createdAt = System.currentTimeMillis()
+        )
+        dao.upsertCharacter(newAccount)
+        if (staysInWorld) {
+            eligiblePool.add(newAccount)
+            trimRetainedAccountsIfNeeded(eligiblePool)
+        }
+        return newAccount
+    }
+
+    private suspend fun trimRetainedAccountsIfNeeded(eligiblePool: MutableList<AiCharacterEntity>) {
+        val retainedAutos = eligiblePool
+            .filter { it.isAutoGenerated && !it.isNewsAccount && it.isRetained }
+            .sortedBy { it.createdAt }
+        val excessAutos = retainedAutos.size - MAX_RETAINED_AUTO_ACCOUNTS
+        if (excessAutos > 0) {
+            val retired = retainedAutos.take(excessAutos).map { it.copy(isRetained = false) }
+            dao.upsertCharacters(retired)
+            val retiredIds = retired.map { it.id }.toSet()
+            eligiblePool.removeAll { it.id in retiredIds }
+        }
+
+        val newsAccounts = eligiblePool
+            .filter { it.isNewsAccount && it.isRetained }
+            .sortedBy { it.createdAt }
+        val excessNews = newsAccounts.size - 4
+        if (excessNews > 0) {
+            val retiredNews = newsAccounts.take(excessNews).map { it.copy(isRetained = false) }
+            dao.upsertCharacters(retiredNews)
+            val retiredIds = retiredNews.map { it.id }.toSet()
+            eligiblePool.removeAll { it.id in retiredIds }
+        }
+    }
+
+    suspend fun simulateFeedPulse(): Int {
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val allCharacters = dao.getAllCharactersOnce()
+        val eligiblePool = allCharacters
+            .filter { (!it.isAutoGenerated && !it.isNewsAccount) || it.isRetained }
+            .toMutableList()
+        val recent = dao.getRecentPostsOnce(12)
+        val recentEvents = dao.getRecentEventHistoryOnce(4)
+        val settings = preferences.globalSettings.first()
+
+        // Text phase starts with an unknown total (the draft call decides how
+        // many posts/comments exist); it becomes exact once drafts are inserted.
+        setGenerationProgress(
+            GenerationProgress(textDone = 0, textTotal = null, isTextPhase = true)
+        )
+        val drafts = try {
+            aiService.generateFeedPulse(
+                userProfile = user,
+                eligibleCharacters = eligiblePool,
+                recentPosts = recent,
+                recentEvents = recentEvents,
+                photoGenMode = settings.photoGenMode
+            )
+        } catch (e: CancellationException) {
+            setGenerationProgress(null)
+            throw e
+        } catch (e: Exception) {
+            setGenerationProgress(null)
+            throw e
+        }
+        val baseTime = System.currentTimeMillis()
+        val createdPosts = mutableListOf<SocialPostEntity>()
+        val postAuthors = mutableMapOf<String, AiCharacterEntity>()
+        val createdComments = mutableListOf<PostCommentEntity>()
+        val commentsPerPost = mutableMapOf<String, MutableList<PostCommentEntity>>()
+
+        drafts.forEachIndexed { idx, draft ->
+            val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
+                ?: return@forEachIndexed
+            val postId = "post_${UUID.randomUUID().toString().take(10)}"
+            val status = if (draft.shouldGeneratePhoto && !draft.photoScenePrompt.isNullOrBlank()) {
+                ImageStatus.GENERATING.name
+            } else {
+                ImageStatus.NONE.name
+            }
+            val isCastOrNews = !author.isAutoGenerated || author.isNewsAccount
+            val maxAllowedComments = if (isCastOrNews) 12 else 5
+            val post = SocialPostEntity(
+                id = postId,
+                authorId = author.id,
+                isUserAuthor = false,
+                textContent = draft.textContent,
+                imagePath = null,
+                imagePrompt = draft.photoScenePrompt,
+                imageStatus = status,
+                imageError = null,
+                likeCount = if (author.isNewsAccount) (35..140).random() else (6..42).random(),
+                repostCount = if (author.isNewsAccount) (5..28).random() else (0..8).random(),
+                trendingTag = draft.trendingTag,
+                createdAt = baseTime + idx * 1500L
+            )
+            createdPosts.add(post)
+            postAuthors[postId] = author
+
+            val postComments = mutableListOf<PostCommentEntity>()
+            draft.initialComments.take(maxAllowedComments).forEachIndexed { cIdx, cDraft ->
+                val commenter = resolveOrCreateAccount(cDraft.characterId, cDraft.autoAccount, eligiblePool)
+                if (commenter != null) {
+                    val entity = PostCommentEntity(
+                        id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                        postId = postId,
+                        authorId = commenter.id,
+                        isUserAuthor = false,
+                        authorName = commenter.name,
+                        authorUsername = commenter.username,
+                        authorAvatarPath = commenter.avatarPath,
+                        textContent = cDraft.textContent,
+                        createdAt = baseTime + idx * 1500L + (cIdx + 1) * 400L
+                    )
+                    createdComments.add(entity)
+                    postComments.add(entity)
+                }
+            }
+            commentsPerPost[postId] = postComments
+        }
+
+        if (createdPosts.isNotEmpty()) {
+            dao.upsertPosts(createdPosts)
+        }
+        if (createdComments.isNotEmpty()) {
+            dao.upsertComments(createdComments)
+        }
+
+        // Plan comment top-ups (posts still under their minimum comment count:
+        // 6-12 for user-made AI & news accounts, 2-5 for auto-generated ones) so
+        // the text progress bar has an exact posts+comments total.
+        val topUpPlans = mutableListOf<CommentTopUpPlan>()
+        createdPosts.forEach { post ->
+            val author = postAuthors[post.id] ?: return@forEach
+            val existing = commentsPerPost[post.id].orEmpty()
+            val isCastOrNews = !author.isAutoGenerated || author.isNewsAccount
+            val targetMin = if (isCastOrNews) 6 else 2
+            val targetMax = if (isCastOrNews) 12 else 5
+            if (existing.size < targetMin) {
+                val neededMin = targetMin - existing.size
+                topUpPlans += CommentTopUpPlan(
+                    post = post,
+                    author = author,
+                    minNeeded = neededMin,
+                    maxNeeded = (targetMax - existing.size).coerceAtLeast(neededMin),
+                    existingTexts = existing.map { it.textContent }
+                )
+            }
+        }
+
+        val generatingImagePosts =
+            createdPosts.filter { it.imageStatus == ImageStatus.GENERATING.name }
+        val textDoneSoFar = createdPosts.size + createdComments.size
+        setGenerationProgress(
+            GenerationProgress(
+                textDone = textDoneSoFar,
+                textTotal = textDoneSoFar + topUpPlans.sumOf { it.minNeeded },
+                imagesDone = 0,
+                imagesTotal = generatingImagePosts.size,
+                isTextPhase = true
+            )
+        )
+
+        // Images generate in the background from here on. The loading card hides
+        // as soon as the text phase below completes, queued images or not.
+        generatingImagePosts.forEach { post ->
+            val author = postAuthors[post.id]
+            val scene = post.imagePrompt
+            if (author != null && !scene.isNullOrBlank()) {
+                enqueuePostImage(post.id)
+                backgroundScope.launch {
+                    try {
+                        synthesizePostImage(post.id, author, scene, user.universeDescription)
+                    } finally {
+                        dequeuePostImage(post.id)
+                        onPostImageFinished()
+                    }
+                }
+            } else {
+                onPostImageFinished()
+            }
+        }
+
+        // Top up comments sequentially in the foreground so progress is real.
+        for (plan in topUpPlans) {
+            val inserted = topUpPostComments(
+                userProfile = user,
+                post = plan.post,
+                author = plan.author,
+                minNeeded = plan.minNeeded,
+                maxNeeded = plan.maxNeeded,
+                existingTexts = plan.existingTexts,
+                eligiblePool = eligiblePool
+            )
+            if (inserted > 0) {
+                updateGenerationProgress { progress ->
+                    progress.copy(
+                        textDone = (progress.textDone + inserted)
+                            .coerceAtMost(progress.textTotal ?: (progress.textDone + inserted))
+                    )
+                }
+            }
+        }
+
+        // Text phase complete: drop the loading card even if images remain queued.
+        synchronized(generationProgressLock) {
+            val current = _generationProgress.value
+            _generationProgress.value =
+                if (current == null || current.imagesTotal == 0 ||
+                    current.imagesDone >= current.imagesTotal
+                ) {
+                    null
+                } else {
+                    current.copy(isTextPhase = false)
+                }
+        }
+        return createdPosts.size
+    }
+
+    private suspend fun topUpPostComments(
+        userProfile: UserProfileEntity,
+        post: SocialPostEntity,
+        author: AiCharacterEntity,
+        minNeeded: Int,
+        maxNeeded: Int,
+        existingTexts: List<String>,
+        eligiblePool: MutableList<AiCharacterEntity>
+    ): Int {
+        return try {
+            val freshPost = dao.getPostOnce(post.id) ?: post
+            // Image context is included only when this exact post has a ready image.
+            val postBitmap = if (freshPost.imageStatus == ImageStatus.READY.name) {
+                mediaStore.loadBitmap(freshPost.imagePath, maxDimension = 1024)
+            } else {
+                null
+            }
+            val batch = aiService.generatePostReactions(
+                userProfile = userProfile,
+                eligibleCharacters = eligiblePool,
+                postAuthorName = author.name,
+                postAuthorHandle = author.username,
+                post = freshPost,
+                postBitmap = postBitmap,
+                minComments = minNeeded,
+                maxComments = maxNeeded,
+                existingCommentTexts = existingTexts
+            )
+            val now = System.currentTimeMillis()
+            val newComments = batch.comments.take(maxNeeded).mapIndexedNotNull { idx, cDraft ->
+                val commenter = resolveOrCreateAccount(cDraft.characterId, cDraft.autoAccount, eligiblePool)
+                    ?: return@mapIndexedNotNull null
+                PostCommentEntity(
+                    id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                    postId = post.id,
+                    authorId = commenter.id,
+                    isUserAuthor = false,
+                    authorName = commenter.name,
+                    authorUsername = commenter.username,
+                    authorAvatarPath = commenter.avatarPath,
+                    textContent = cDraft.textContent,
+                    createdAt = now + (idx + 1) * 500L
+                )
+            }
+            if (newComments.isNotEmpty()) {
+                dao.upsertComments(newComments)
+            }
+            newComments.size
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Comment top-up skipped for post=${post.id}", e)
+            0
+        }
+    }
+
+    suspend fun retryPostImageGeneration(postId: String) {
+        val post = dao.getPostOnce(postId) ?: return
+        val author = dao.getCharacterOnce(post.authorId) ?: return
+        val universe = dao.getUserProfileOnce()?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION
+        val scene = post.imagePrompt ?: post.textContent
+        dao.updatePost(post.copy(imageStatus = ImageStatus.GENERATING.name, imageError = null))
+        enqueuePostImage(postId)
+        try {
+            synthesizePostImage(postId, author, scene, universe)
+        } finally {
+            dequeuePostImage(postId)
+            onPostImageFinished()
+        }
+    }
+
+    private suspend fun synthesizePostImage(
+        postId: String,
+        author: AiCharacterEntity,
+        scenePrompt: String,
+        universeDescription: String
+    ) {
+        try {
+            val avatarBitmap = mediaStore.loadBitmap(author.avatarPath, maxDimension = 1024)
+            val generated = aiService.generateCharacterImageForPost(
+                character = author,
+                characterAvatarBitmap = avatarBitmap,
+                scenePrompt = scenePrompt,
+                universeDescription = universeDescription
+            )
+            val savedPath = mediaStore.saveBitmap(generated, "post_${author.id}")
+            val current = dao.getPostOnce(postId) ?: return
+            dao.updatePost(
+                current.copy(
+                    imagePath = savedPath,
+                    imageStatus = ImageStatus.READY.name,
+                    imageError = null
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Post image generation failed for post=$postId", e)
+            val current = dao.getPostOnce(postId) ?: return
+            dao.updatePost(
+                current.copy(
+                    imageStatus = ImageStatus.FAILED.name,
+                    imageError = e.localizedMessage ?: "Failed to generate photo."
+                )
+            )
+        }
+    }
+
+    suspend fun publishUserPost(
+        textContent: String,
+        attachedImageUri: Uri?,
+        trendingTag: String?
+    ): PublishPostOutcome {
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val savedImagePath = attachedImageUri?.let { mediaStore.saveUri(it, "user_post") }
+        val postId = "post_${UUID.randomUUID().toString().take(10)}"
+        val cleanText = textContent.trim()
+        val cleanTag = trendingTag?.trim()?.removePrefix("#")?.takeIf { it.isNotBlank() }
+        val post = SocialPostEntity(
+            id = postId,
+            authorId = "user",
+            isUserAuthor = true,
+            textContent = cleanText,
+            imagePath = savedImagePath,
+            imageStatus = if (savedImagePath != null) ImageStatus.READY.name else ImageStatus.NONE.name,
+            trendingTag = cleanTag,
+            createdAt = System.currentTimeMillis()
+        )
+        dao.upsertPost(post)
+
+        val settings = preferences.globalSettings.first()
+        val eligiblePool = dao.getAllCharactersOnce()
+            .filter { (!it.isAutoGenerated && !it.isNewsAccount) || it.isRetained }
+            .toMutableList()
+        var resultSummary = ""
+        var impactSummary = ""
+        var rawImpacts: List<RelationshipImpact> = emptyList()
+        val collectedComments = mutableListOf<PostCommentEntity>()
+
+        if (settings.autoReactionsEnabled) {
+            val bitmap = mediaStore.loadBitmap(savedImagePath, maxDimension = 1024)
+            val batch = aiService.generatePostReactions(
+                userProfile = user,
+                eligibleCharacters = eligiblePool,
+                postAuthorName = user.name,
+                postAuthorHandle = user.username,
+                post = post,
+                postBitmap = bitmap,
+                minComments = 6,
+                maxComments = 12
+            )
+            resultSummary = batch.resultSummary
+            impactSummary = batch.impactSummary
+            rawImpacts = batch.relationshipImpacts
+
+            val latest = dao.getPostOnce(postId)
+            if (latest != null) {
+                dao.updatePost(latest.copy(likeCount = latest.likeCount + batch.extraLikes))
+            }
+            val now = System.currentTimeMillis()
+            val commentEntities = batch.comments.mapIndexedNotNull { idx, draft ->
+                val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
+                    ?: return@mapIndexedNotNull null
+                PostCommentEntity(
+                    id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                    postId = postId,
+                    authorId = author.id,
+                    isUserAuthor = false,
+                    authorName = author.name,
+                    authorUsername = author.username,
+                    authorAvatarPath = author.avatarPath,
+                    textContent = draft.textContent,
+                    createdAt = now + idx * 900L
+                )
+            }
+            if (commentEntities.isNotEmpty()) {
+                dao.upsertComments(commentEntities)
+                collectedComments.addAll(commentEntities)
+            }
+
+            if (commentEntities.size < 6) {
+                val neededMin = 6 - commentEntities.size
+                val neededMax = (10 - commentEntities.size).coerceAtLeast(neededMin)
+                val extraBatch = aiService.generatePostReactions(
+                    userProfile = user,
+                    eligibleCharacters = eligiblePool,
+                    postAuthorName = user.name,
+                    postAuthorHandle = user.username,
+                    post = post,
+                    postBitmap = null,
+                    minComments = neededMin,
+                    maxComments = neededMax,
+                    existingCommentTexts = commentEntities.map { it.textContent }
+                )
+                val extraEntities = extraBatch.comments.take(neededMax).mapIndexedNotNull { idx, draft ->
+                    val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
+                        ?: return@mapIndexedNotNull null
+                    PostCommentEntity(
+                        id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                        postId = postId,
+                        authorId = author.id,
+                        isUserAuthor = false,
+                        authorName = author.name,
+                        authorUsername = author.username,
+                        authorAvatarPath = author.avatarPath,
+                        textContent = draft.textContent,
+                        createdAt = System.currentTimeMillis() + (idx + 1) * 500L
+                    )
+                }
+                if (extraEntities.isNotEmpty()) {
+                    dao.upsertComments(extraEntities)
+                    collectedComments.addAll(extraEntities)
+                }
+            }
+        }
+
+        val finalPost = dao.getPostOnce(postId) ?: post
+        // Only user-created accounts impacted by the post appear in "What Accounts Thought".
+        val resolvedThoughts = applyRelationshipImpacts(
+            impacts = rawImpacts,
+            charactersById = eligiblePool.associateBy { it.id }
+        )
+        val resolvedResult = resultSummary.ifBlank {
+            if (collectedComments.isNotEmpty()) {
+                "Your post drew ${finalPost.likeCount} likes and ${collectedComments.size} replies from across the timeline."
+            } else {
+                "Published to the timeline: \"${cleanText.take(180)}\""
+            }
+        }
+        val resolvedImpact = impactSummary.ifBlank {
+            if (collectedComments.isNotEmpty()) {
+                val topVoices = collectedComments.take(2).joinToString(" & ") { it.authorName }
+                "$topVoices and ${collectedComments.size} accounts weighed in on your update."
+            } else {
+                "Added to your public timeline."
+            }
+        }
+        val historyEntry = HistoryEntryEntity(
+            id = "hist_post_${UUID.randomUUID().toString().take(8)}",
+            entryType = HistoryEntryType.USER_POST.name,
+            title = cleanTag?.let { "Post · #$it" } ?: "Timeline Post",
+            description = cleanText,
+            resultDescription = resolvedResult,
+            impactSummary = resolvedImpact,
+            accountThoughtsJson = HistoryJsonCodec.encodeThoughts(resolvedThoughts),
+            linkedPostId = postId,
+            trendingTag = cleanTag,
+            createdAt = post.createdAt
+        )
+        dao.upsertHistoryEntry(historyEntry)
+
+        val bannerText = buildString {
+            append(resolvedImpact)
+            if (length < 180 && resolvedResult != resolvedImpact) {
+                append(" ")
+                append(resolvedResult)
+            }
+        }.trim().take(300)
+
+        return PublishPostOutcome(
+            postId = postId,
+            historyEntry = historyEntry,
+            bannerPreview = bannerText
+        )
+    }
+
+    // --- Random Events & History Operations ---
+
+    suspend fun generateRandomEvent(): RandomEventDraft {
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val eligiblePool = dao.getAllCharactersOnce()
+            .filter { (!it.isAutoGenerated && !it.isNewsAccount) || it.isRetained }
+        val recentPosts = dao.getRecentPostsOnce(8)
+        val recentEvents = dao.getRecentEventHistoryOnce(6)
+        setGenerationProgress(GenerationProgress(textTotal = null, isTextPhase = true))
+        return try {
+            aiService.generateRandomEvent(
+                userProfile = user,
+                eligibleCharacters = eligiblePool,
+                recentPosts = recentPosts,
+                recentEvents = recentEvents
+            )
+        } finally {
+            finishTextGenerationProgress()
+        }
+    }
+
+    suspend fun resolveEventAndSave(
+        eventDraft: RandomEventDraft,
+        selectedOptionIndex: Int,
+        diceRollEnabled: Boolean,
+        d20Value: Int,
+        existingHistoryId: String? = null,
+        previousResultDescription: String? = null
+    ): ResolvedEventOutcome {
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val eligiblePool = dao.getAllCharactersOnce()
+            .filter { (!it.isAutoGenerated && !it.isNewsAccount) || it.isRetained }
+        val safeIdx = selectedOptionIndex.coerceIn(0, (eventDraft.options.size - 1).coerceAtLeast(0))
+        val chosenOption = eventDraft.options.getOrElse(safeIdx) {
+            EventOptionSpec("Respond", "Handle the situation in your own style.")
+        }
+        val clampedD20 = d20Value.coerceIn(1, 20)
+
+        setGenerationProgress(GenerationProgress(textTotal = null, isTextPhase = true))
+        val resolution = try {
+            aiService.resolveEventOutcome(
+                userProfile = user,
+                eligibleCharacters = eligiblePool,
+                eventTitle = eventDraft.title,
+                eventDescription = eventDraft.description,
+                chosenOption = chosenOption,
+                diceRollEnabled = diceRollEnabled,
+                d20Value = clampedD20,
+                previousResultDescription = previousResultDescription
+            )
+        } finally {
+            finishTextGenerationProgress()
+        }
+
+        val existing = existingHistoryId?.let { dao.getHistoryEntryOnce(it) }
+        val poolMap = eligiblePool.associateBy { it.id }.toMutableMap()
+        if (existing != null) {
+            // Undo prior deltas from this event when regenerating responses so scores stay accurate.
+            val priorThoughts = HistoryJsonCodec.decodeThoughts(existing.accountThoughtsJson)
+            val reverted = priorThoughts.mapNotNull { old ->
+                val charId = old.characterId ?: return@mapNotNull null
+                val cur = poolMap[charId] ?: return@mapNotNull null
+                if (!cur.isUserCreated || old.scoreDelta == 0) return@mapNotNull null
+                val updated = cur.copy(
+                    relationshipScore = (cur.relationshipScore - old.scoreDelta).coerceIn(-100, 100)
+                )
+                poolMap[charId] = updated
+                updated
+            }
+            if (reverted.isNotEmpty()) {
+                dao.upsertCharacters(reverted)
+            }
+        }
+
+        val resolvedThoughts = applyRelationshipImpacts(
+            impacts = resolution.relationshipImpacts,
+            charactersById = poolMap
+        )
+
+        val entry = HistoryEntryEntity(
+            id = existing?.id ?: "hist_evt_${UUID.randomUUID().toString().take(8)}",
+            entryType = HistoryEntryType.EVENT.name,
+            title = eventDraft.title,
+            description = eventDraft.description,
+            resultDescription = resolution.resultDescription,
+            impactSummary = resolution.impactSummary,
+            optionsJson = HistoryJsonCodec.encodeOptions(eventDraft.options),
+            selectedOptionIndex = safeIdx,
+            selectedOptionLabel = chosenOption.title,
+            diceRollEnabled = diceRollEnabled,
+            d20Value = clampedD20,
+            accountThoughtsJson = HistoryJsonCodec.encodeThoughts(resolvedThoughts),
+            linkedPostId = null,
+            trendingTag = d20TierLabel(clampedD20),
+            createdAt = existing?.createdAt ?: System.currentTimeMillis()
+        )
+        dao.upsertHistoryEntry(entry)
+
+        val popupText = resolution.shortPopupSummary.ifBlank { resolution.resultDescription }.take(300)
+        return ResolvedEventOutcome(entry = entry, shortPopupSummary = popupText)
+    }
+
+    suspend fun regenerateEventResponsesForHistoryEntry(entryId: String): ResolvedEventOutcome? {
+        val existing = dao.getHistoryEntryOnce(entryId) ?: return null
+        if (existing.entryType != HistoryEntryType.EVENT.name) return null
+        val options = HistoryJsonCodec.decodeOptions(existing.optionsJson)
+            .ifEmpty {
+                listOf(
+                    EventOptionSpec(
+                        title = existing.selectedOptionLabel.ifBlank { "Respond" },
+                        description = "Follow through on your chosen response."
+                    )
+                )
+            }
+        val draft = RandomEventDraft(
+            title = existing.title,
+            description = existing.description,
+            options = options
+        )
+        return resolveEventAndSave(
+            eventDraft = draft,
+            selectedOptionIndex = existing.selectedOptionIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0)),
+            diceRollEnabled = existing.diceRollEnabled,
+            d20Value = existing.d20Value.coerceIn(1, 20),
+            existingHistoryId = existing.id,
+            previousResultDescription = existing.resultDescription
+        )
+    }
+
+    suspend fun generateRelationshipTitleForType(
+        characterId: String,
+        titleType: RelationshipTitleType
+    ): AiCharacterEntity? {
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val character = dao.getCharacterOnce(characterId) ?: return null
+        if (!character.isUserCreated) return character
+        val newTitle = aiService.generateRelationshipTitleForType(
+            userProfile = user,
+            character = character,
+            titleType = titleType
+        )
+        // Only update the relationship title; keep the current -100..100 score unchanged.
+        val updated = character.copy(relationshipTitle = newTitle)
+        dao.upsertCharacter(updated)
+        return updated
+    }
+
+    private suspend fun applyRelationshipImpacts(
+        impacts: List<RelationshipImpact>,
+        charactersById: Map<String, AiCharacterEntity>
+    ): List<AccountThought> {
+        if (impacts.isEmpty()) return emptyList()
+        val updatedCharacters = mutableListOf<AiCharacterEntity>()
+        val thoughts = mutableListOf<AccountThought>()
+        impacts.forEach { impact ->
+            val current = charactersById[impact.characterId] ?: return@forEach
+            if (!current.isUserCreated) return@forEach
+            val newScore = (current.relationshipScore + impact.scoreDelta).coerceIn(-100, 100)
+            val newTitle = impact.newTitle.ifBlank { current.relationshipTitle }
+            updatedCharacters.add(
+                current.copy(
+                    relationshipScore = newScore,
+                    relationshipTitle = newTitle
+                )
+            )
+            thoughts.add(
+                AccountThought(
+                    characterId = current.id,
+                    accountName = current.name,
+                    accountHandle = current.username,
+                    sentiment = impact.sentiment,
+                    thought = impact.thought,
+                    scoreDelta = impact.scoreDelta,
+                    newRelationshipTitle = newTitle
+                )
+            )
+        }
+        if (updatedCharacters.isNotEmpty()) {
+            dao.upsertCharacters(updatedCharacters)
+        }
+        return thoughts
+    }
+
+    suspend fun sendCommentAndGenerateReply(postId: String, replyText: String) {
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val post = dao.getPostOnce(postId) ?: return
+        val now = System.currentTimeMillis()
+        val userComment = PostCommentEntity(
+            id = "cmt_${UUID.randomUUID().toString().take(10)}",
+            postId = postId,
+            authorId = "user",
+            isUserAuthor = true,
+            authorName = user.name,
+            authorUsername = user.username,
+            authorAvatarPath = user.avatarPath,
+            textContent = replyText.trim(),
+            createdAt = now
+        )
+        dao.upsertComment(userComment)
+
+        val allCharacters = dao.getAllCharactersOnce()
+        val history = dao.getCommentsForPostOnce(postId)
+        val threadAuthorIds = history.map { it.authorId }.toSet() + post.authorId
+        val eligiblePool = allCharacters
+            .filter { (!it.isAutoGenerated && !it.isNewsAccount) || it.isRetained || it.id in threadAuthorIds }
+            .toMutableList()
+        // The thread's post image is included only because this reply is a comment
+        // under that exact post, and only once the image is ready.
+        val threadPostBitmap = if (post.imageStatus == ImageStatus.READY.name) {
+            mediaStore.loadBitmap(post.imagePath, maxDimension = 1024)
+        } else {
+            null
+        }
+        val result = aiService.generateThreadReply(
+            userProfile = user,
+            eligibleCharacters = eligiblePool,
+            allCharacters = allCharacters,
+            post = post,
+            existingComments = history,
+            userReplyText = replyText.trim(),
+            postBitmap = threadPostBitmap
+        )
+        val aiEntities = result.replies.mapIndexedNotNull { idx, draft ->
+            val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
+                ?: return@mapIndexedNotNull null
+            PostCommentEntity(
+                id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                postId = postId,
+                authorId = author.id,
+                isUserAuthor = false,
+                authorName = author.name,
+                authorUsername = author.username,
+                authorAvatarPath = author.avatarPath,
+                textContent = draft.textContent,
+                createdAt = System.currentTimeMillis() + (idx + 1) * 700L
+            )
+        }
+        if (aiEntities.isNotEmpty()) {
+            dao.upsertComments(aiEntities)
+        }
+        applyRelationshipImpacts(
+            impacts = result.relationshipImpacts,
+            charactersById = eligiblePool.associateBy { it.id }
+        )
+    }
+
+    suspend fun sendDirectMessage(
+        characterId: String,
+        userText: String,
+        onStreamingPartial: (String) -> Unit
+    ) {
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val character = dao.getCharacterOnce(characterId)
+            ?: throw IllegalStateException("Character not found.")
+        val cleanText = userText.trim()
+        if (cleanText.isBlank()) return
+
+        val recentBefore = dao.getMessagesForCharacterOnce(characterId)
+        val userMsg = DirectMessageEntity(
+            id = "dm_${UUID.randomUUID().toString().take(10)}",
+            characterId = characterId,
+            isFromUser = true,
+            textContent = cleanText,
+            createdAt = System.currentTimeMillis()
+        )
+        dao.upsertMessage(userMsg)
+
+        val otherAccounts = dao.getAllCharactersOnce()
+            .filter { it.id != characterId && ((!it.isAutoGenerated && !it.isNewsAccount) || it.isRetained) }
+        val reply = aiService.streamDirectMessageReply(
+            userProfile = user,
+            character = character,
+            otherAccounts = otherAccounts,
+            recentMessages = recentBefore,
+            userMessage = cleanText,
+            onPartialText = onStreamingPartial
+        )
+        dao.upsertMessage(
+            DirectMessageEntity(
+                id = "dm_${UUID.randomUUID().toString().take(10)}",
+                characterId = characterId,
+                isFromUser = false,
+                textContent = reply,
+                createdAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun triggerProactiveDm(
+        triggerContext: String,
+        force: Boolean = false
+    ): ProactiveDmOutcome? {
+        val settings = preferences.globalSettings.first()
+        if (!force && !settings.proactiveDmsEnabled) return null
+
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val allCharacters = dao.getAllCharactersOnce()
+        val candidates = allCharacters.filter {
+            !it.isNewsAccount && (!it.isAutoGenerated || it.isRetained)
+        }
+        if (candidates.isEmpty()) return null
+
+        val recentPosts = dao.getRecentPostsOnce(12)
+        val recentComments = dao.getAllCommentsOnce().takeLast(25)
+        val recentEvents = dao.getRecentEventHistoryOnce(5)
+        val recentMessagesByChar = dao.getAllMessagesOnce().groupBy { it.characterId }
+
+        val draft = aiService.generateProactiveDm(
+            userProfile = user,
+            candidates = candidates,
+            recentPosts = recentPosts,
+            recentComments = recentComments,
+            recentEvents = recentEvents,
+            recentMessagesByChar = recentMessagesByChar,
+            triggerContext = triggerContext
+        )
+
+        val sender = candidates.find { it.id == draft.characterId } ?: candidates.first()
+        val msg = DirectMessageEntity(
+            id = "dm_${UUID.randomUUID().toString().take(10)}",
+            characterId = sender.id,
+            isFromUser = false,
+            textContent = draft.messageText,
+            createdAt = System.currentTimeMillis()
+        )
+        dao.upsertMessage(msg)
+        return ProactiveDmOutcome(character = sender, message = msg)
+    }
+
+    private fun sanitizeUsername(input: String): String {
+        val cleaned = input.trim()
+            .removePrefix("@")
+            .lowercase()
+            .replace(Regex("[^a-z0-9._]"), "")
+        return cleaned.ifBlank { "ai_social_media_user" }
+    }
+}

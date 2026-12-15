@@ -1,0 +1,561 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import com.example.data.local.GlobalSettings
+import com.example.data.local.PhotoGenMode
+import com.example.ui.theme.AppThemeOption
+import com.example.ui.theme.LocalAiSocialMediaColors
+import com.example.ui.theme.paletteFor
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GlobalSettingsScreen(
+    settings: GlobalSettings,
+    onBack: () -> Unit,
+    onSelectTheme: (AppThemeOption) -> Unit,
+    onSelectPhotoGenMode: (PhotoGenMode) -> Unit,
+    onToggleAutoReactions: (Boolean) -> Unit,
+    onToggleProactiveDms: (Boolean) -> Unit,
+    onToggleConfirmSwitchSaves: (Boolean) -> Unit,
+    onToggleShowTrendingTags: (Boolean) -> Unit,
+    onToggleAutoCheckForUpdates: (Boolean) -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
+    updateStatusLabel: String? = null,
+    isCheckingForUpdate: Boolean = false,
+    onBeaverNetApiKeyChange: (String) -> Unit = {},
+    onHordeApiKeyChange: (String) -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val ext = LocalAiSocialMediaColors.current
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("Global Settings", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            text = "Shared across all save slots",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                navigationIcon = {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.testTag("settings_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = "Back"
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 640.dp),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // Global Theme Picker
+                item(key = "global_appearance") {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Text(
+                                text = "Appearance",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Choose a dark or tinted theme applied across every save slot.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val darkThemes = AppThemeOption.entries.filter { it.isDark }
+                                val lightThemes = AppThemeOption.entries.filter { !it.isDark }
+
+                                darkThemes.forEach { option ->
+                                    ThemeOptionTile(
+                                        option = option,
+                                        selected = option == settings.activeTheme,
+                                        badgeText = "DARK · DEFAULT",
+                                        onClick = { onSelectTheme(option) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+
+                                lightThemes.chunked(2).forEach { pair ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        pair.forEach { option ->
+                                            ThemeOptionTile(
+                                                option = option,
+                                                selected = option == settings.activeTheme,
+                                                badgeText = null,
+                                                onClick = { onSelectTheme(option) },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        if (pair.size == 1) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // AI Simulation Settings
+                item(key = "ai_simulation_settings") {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Text(
+                                text = "AI Simulation",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Control how AI characters post photos and react across all worlds.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            Text(
+                                text = "Feed Pulse Photo Generation",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+
+                            PhotoGenMode.entries.forEach { mode ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { onSelectPhotoGenMode(mode) }
+                                        .padding(vertical = 6.dp)
+                                        .testTag("photo_mode_${mode.name.lowercase()}"),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RadioButton(
+                                        selected = settings.photoGenMode == mode,
+                                        onClick = { onSelectPhotoGenMode(mode) }
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = mode.title,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = mode.subtitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 10.dp),
+                                color = ext.cardBorder
+                            )
+
+                            SettingsSwitchRow(
+                                title = "AI Reactions on Your Posts",
+                                subtitle = "AI characters automatically like and reply when you post",
+                                checked = settings.autoReactionsEnabled,
+                                testTag = "toggle_auto_reactions",
+                                onCheckedChange = onToggleAutoReactions
+                            )
+
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 10.dp),
+                                color = ext.cardBorder
+                            )
+
+                            SettingsSwitchRow(
+                                title = "Proactive Account DMs",
+                                subtitle = "Accounts randomly message you first based on relationships, bios, descriptions, and recent actions",
+                                checked = settings.proactiveDmsEnabled,
+                                testTag = "toggle_proactive_dms",
+                                onCheckedChange = onToggleProactiveDms
+                            )
+                        }
+                    }
+                }
+
+                // Feed & Save Slot Preferences
+                item(key = "feed_and_save_prefs") {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Text(
+                                text = "Feed & Save Behavior",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            SettingsSwitchRow(
+                                title = "Show Trending Tags",
+                                subtitle = "Display #topic chips and tag filters on the Feed",
+                                checked = settings.showTrendingTags,
+                                testTag = "toggle_trending_tags",
+                                onCheckedChange = onToggleShowTrendingTags
+                            )
+
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 10.dp),
+                                color = ext.cardBorder
+                            )
+
+                            SettingsSwitchRow(
+                                title = "Prompt Before Switching Saves",
+                                subtitle = "Ask to save your current timeline before loading another slot",
+                                checked = settings.confirmBeforeSwitchingSaves,
+                                testTag = "toggle_confirm_switch_saves",
+                                onCheckedChange = onToggleConfirmSwitchSaves
+                            )
+                        }
+                    }
+                }
+
+                // App updates (GitHub Releases auto-updater)
+                item(key = "app_updates") {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Text(
+                                text = "App Updates",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "AI Social Media ${com.example.BuildConfig.VERSION_NAME} · " +
+                                    "checks GitHub Releases for a newer signed build",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            SettingsSwitchRow(
+                                title = "Check for Updates on Launch",
+                                subtitle = "Quietly check GitHub Releases when the app starts",
+                                checked = settings.autoCheckForUpdates,
+                                testTag = "toggle_auto_check_updates",
+                                onCheckedChange = onToggleAutoCheckForUpdates
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Button(
+                                onClick = onCheckForUpdates,
+                                enabled = !isCheckingForUpdate,
+                                modifier = Modifier.testTag("check_updates_button")
+                            ) {
+                                Text(if (isCheckingForUpdate) "Checking…" else "Check for Updates")
+                            }
+
+                            if (!updateStatusLabel.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = updateStatusLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("update_status_label")
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Provider API keys (BeaverNet text = required, AI Horde images = optional)
+                item(key = "api_keys") {
+                    var beaverKey by remember(settings.beaverNetApiKey) {
+                        mutableStateOf(settings.beaverNetApiKey)
+                    }
+                    var hordeKey by remember(settings.hordeApiKey) {
+                        mutableStateOf(settings.hordeApiKey)
+                    }
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Text(
+                                text = "API Keys",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Stored only on this device. Text generation runs on BeaverNet; images run on AI Horde.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            OutlinedTextField(
+                                value = beaverKey,
+                                onValueChange = { value ->
+                                    beaverKey = value
+                                    onBeaverNetApiKeyChange(value)
+                                },
+                                label = { Text("BeaverNet API key (required)") },
+                                supportingText = {
+                                    Text(
+                                        "Get or reset a key at net.beaverai.org. If its usage runs out, " +
+                                            "generation pauses and asks you to re-check it here."
+                                    )
+                                },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("beaver_api_key_field")
+                            )
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            OutlinedTextField(
+                                value = hordeKey,
+                                onValueChange = { value ->
+                                    hordeKey = value
+                                    onHordeApiKeyChange(value)
+                                },
+                                label = { Text("AI Horde API key (optional)") },
+                                supportingText = {
+                                    Text(
+                                        "For image generation. Leave blank to use the anonymous " +
+                                            "queue, which is much slower."
+                                    )
+                                },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("horde_api_key_field")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    testTag: String,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag)
+        )
+    }
+}
+
+@Composable
+private fun ThemeOptionTile(
+    option: AppThemeOption,
+    selected: Boolean,
+    badgeText: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val ext = LocalAiSocialMediaColors.current
+    val palette = paletteFor(option)
+
+    Surface(
+        modifier = modifier
+            .testTag("global_theme_${option.name.lowercase()}")
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else ext.subtleSurface,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) MaterialTheme.colorScheme.primary else ext.cardBorder
+        )
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(palette.extended.swatchCanvas)
+                    .border(1.5.dp, palette.extended.cardBorder, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(palette.extended.swatchPrimary)
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = option.displayName,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (!badgeText.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = ext.aiBadgeBg
+                        ) {
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.aiBadgeText,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = option.tagline,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "Selected theme",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}

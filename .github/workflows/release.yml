@@ -1,0 +1,220 @@
+name: Release
+
+# Builds a signed release APK and publishes it as a GitHub Release that the
+# in-app auto-updater (com.example.update.AppUpdateRepository) can quick-install.
+#
+#  - Push a version tag:  git tag v1.2.3 && git push origin v1.2.3
+#      -> versionName from the tag, versionCode = this workflow's run number
+#         (strictly increasing, which Android requires for in-place updates).
+#  - Or run manually (Actions tab -> Release -> Run workflow) for a test build:
+#      blank inputs = dev version, published as a prerelease (the updater only
+#      ever follows the latest *stable* release).
+#
+# Required repository secrets (Settings -> Secrets and variables -> Actions).
+# See RELEASING.md for the exact keytool commands to create them:
+#   KEYSTORE_BASE64     base64-encoded upload keystore (.jks)
+#   KEYSTORE_PASSWORD   keystore password
+#   KEY_PASSWORD        key password (same value works for PKCS12 keystores)
+#   KEY_ALIAS           key alias (upload)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Version name without the leading v (blank = dev build)"
+        required: false
+        type: string
+      version_code:
+        description: "Version code (blank = auto-increment run number)"
+        required: false
+        type: string
+      prerelease:
+        description: "Publish as prerelease (hidden from the auto-updater)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, sign and publish release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG_NAME="$REF_NAME"
+            VERSION_NAME="${TAG_NAME#v}"
+            VERSION_CODE="$RUN_NUMBER"
+            IS_PRERELEASE="false"
+          else
+            VERSION_NAME="${INPUT_VERSION_NAME:-}"
+            VERSION_CODE="${INPUT_VERSION_CODE:-}"
+            IS_PRERELEASE="${INPUT_PRERELEASE:-true}"
+            if [ -z "$VERSION_NAME" ]; then
+              VERSION_NAME="0.0.0-dev.$RUN_NUMBER"
+            fi
+            if [ -z "$VERSION_CODE" ]; then
+              VERSION_CODE="$RUN_NUMBER"
+            fi
+            TAG_NAME="v$VERSION_NAME"
+          fi
+
+          if ! echo "$VERSION_CODE" | grep -Eq '^[0-9]+$'; then
+            echo "::error::Version code '$VERSION_CODE' must be a positive integer."
+            exit 1
+          fi
+          if ! echo "$VERSION_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
+            echo "::error::Version name '$VERSION_NAME' contains unsupported characters."
+            exit 1
+          fi
+
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG_NAME (versionName=$VERSION_NAME, versionCode=$VERSION_CODE, prerelease=$IS_PRERELEASE)"
+
+      - name: Check signing secrets are configured
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+        run: |
+          missing=""
+          [ -z "$KEYSTORE_BASE64" ] && missing="$missing KEYSTORE_BASE64"
+          [ -z "$KEYSTORE_PASSWORD" ] && missing="$missing KEYSTORE_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required Actions secret(s):$missing"
+            echo "::error::Add them under Settings -> Secrets and variables -> Actions. See RELEASING.md for the exact keytool commands."
+            exit 1
+          fi
+          echo "Signing secrets present."
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # compileSdk is release(36) { minorApiLevel = 1 } in app/build.gradle.kts
+          packages: "platform-tools platforms;android-36.1 build-tools;36.0.0"
+
+      - name: Decode signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/my-upload-key.jks"
+          test -s "$RUNNER_TEMP/my-upload-key.jks"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Run unit tests
+        # AGP 9 only generates unit-test tasks for the debug variant.
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build signed release APK
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          KEYSTORE_PATH: ${{ runner.temp }}/my-upload-key.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.KEYSTORE_PASSWORD || secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -z "$KEY_ALIAS" ]; then export KEY_ALIAS="upload"; fi
+          ./gradlew assembleRelease --stacktrace
+
+      - name: Verify APK signature
+        run: |
+          APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          echo "Verifying $APK with $APKSIGNER"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+
+      - name: Package release assets (APK + update.json + checksum)
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          TAG_NAME: ${{ steps.version.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shutil
+
+          version_name = os.environ["VERSION_NAME"]
+          version_code = int(os.environ["VERSION_CODE"])
+          tag = os.environ["TAG_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          src_dir = pathlib.Path("app/build/outputs/apk/release")
+          src = next(src_dir.glob("*.apk"))
+          apk_name = f"AI-Social-Media-{version_name}.apk"
+
+          dist = pathlib.Path("dist")
+          dist.mkdir(exist_ok=True)
+          dest = dist / apk_name
+          shutil.copyfile(src, dest)
+
+          sha256 = hashlib.sha256(dest.read_bytes()).hexdigest()
+          (dist / f"{apk_name}.sha256").write_text(f"{sha256}  {apk_name}\n")
+
+          update = {
+              "versionName": version_name,
+              "versionCode": version_code,
+              "tag": tag,
+              "apkName": apk_name,
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+              "sha256": sha256,
+              "notes": "",
+          }
+          (dist / "update.json").write_text(json.dumps(update, indent=2) + "\n")
+          print(json.dumps(update, indent=2))
+          PY
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Social-Media-${{ steps.version.outputs.version_name }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: AI Social Media ${{ steps.version.outputs.version_name }}
+          generate_release_notes: true
+          prerelease: ${{ steps.version.outputs.prerelease }}
+          files: dist/*
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

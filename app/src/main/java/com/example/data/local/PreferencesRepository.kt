@@ -1,0 +1,190 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.ui.theme.AppThemeOption
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import java.io.File
+
+private val Context.aiSocialMediaDataStore: DataStore<Preferences> by preferencesDataStore(name = "ai_social_media_prefs")
+
+/**
+ * Before the rebrand the app stored preferences as `persona_prefs`. Copy the
+ * old file to the new name once so upgrading installs keep their settings,
+ * API keys and active save slot.
+ */
+private fun migrateLegacyPreferencesFile(context: Context) {
+    val dir = File(context.filesDir, "datastore")
+    val target = File(dir, "ai_social_media_prefs.preferences_pb")
+    val legacy = File(dir, "persona_prefs.preferences_pb")
+    if (!target.exists() && legacy.exists()) {
+        legacy.copyTo(target)
+    }
+}
+
+enum class PhotoGenMode(
+    val title: String,
+    val subtitle: String
+) {
+    BALANCED("Smart Random", "Randomly generates character photos when post text fits a visual scene"),
+    FREQUENT("Photo Heavy", "Generates character photos for most visual posts"),
+    TEXT_ONLY("Text Only", "Faster text-only pulses without automatic photo generation")
+}
+
+data class GlobalSettings(
+    val activeTheme: AppThemeOption = AppThemeOption.MIDNIGHT,
+    val photoGenMode: PhotoGenMode = PhotoGenMode.BALANCED,
+    val autoReactionsEnabled: Boolean = true,
+    val proactiveDmsEnabled: Boolean = true,
+    val confirmBeforeSwitchingSaves: Boolean = true,
+    val showTrendingTags: Boolean = true,
+    val autoCheckForUpdates: Boolean = true,
+    /** BeaverNet key for all AI text generation. Required; blank blocks text gen with a Settings prompt. */
+    val beaverNetApiKey: String = "",
+    /** AI Horde key for image generation. Optional; blank uses the anonymous (slow) queue. */
+    val hordeApiKey: String = ""
+)
+
+class PreferencesRepository(private val context: Context) {
+    init {
+        migrateLegacyPreferencesFile(context.applicationContext)
+    }
+
+    private object Keys {
+        val THEME = stringPreferencesKey("app_theme")
+        val ONBOARDED = booleanPreferencesKey("has_completed_onboarding")
+        val ACTIVE_SLOT_ID = stringPreferencesKey("active_slot_id")
+        val PHOTO_GEN_MODE = stringPreferencesKey("photo_gen_mode")
+        val AUTO_REACTIONS = booleanPreferencesKey("auto_reactions_enabled")
+        val PROACTIVE_DMS = booleanPreferencesKey("proactive_dms_enabled")
+        val CONFIRM_SWITCH_SAVE = booleanPreferencesKey("confirm_switch_save")
+        val SHOW_TRENDING_TAGS = booleanPreferencesKey("show_trending_tags")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val DISMISSED_UPDATE_VERSION_CODE = intPreferencesKey("dismissed_update_version_code")
+        val BEAVERNET_API_KEY = stringPreferencesKey("beavernet_api_key")
+        val HORDE_API_KEY = stringPreferencesKey("horde_api_key")
+    }
+
+    val globalSettings: Flow<GlobalSettings> = context.aiSocialMediaDataStore.data.map { prefs ->
+        val theme = AppThemeOption.entries.firstOrNull { it.name == prefs[Keys.THEME] }
+            ?: AppThemeOption.MIDNIGHT
+        val photoMode = PhotoGenMode.entries.firstOrNull { it.name == prefs[Keys.PHOTO_GEN_MODE] }
+            ?: PhotoGenMode.BALANCED
+        GlobalSettings(
+            activeTheme = theme,
+            photoGenMode = photoMode,
+            autoReactionsEnabled = prefs[Keys.AUTO_REACTIONS] ?: true,
+            proactiveDmsEnabled = prefs[Keys.PROACTIVE_DMS] ?: true,
+            confirmBeforeSwitchingSaves = prefs[Keys.CONFIRM_SWITCH_SAVE] ?: true,
+            showTrendingTags = prefs[Keys.SHOW_TRENDING_TAGS] ?: true,
+            autoCheckForUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            beaverNetApiKey = prefs[Keys.BEAVERNET_API_KEY].orEmpty(),
+            hordeApiKey = prefs[Keys.HORDE_API_KEY].orEmpty()
+        )
+    }
+
+    /** Current BeaverNet key (read per AI request by SocialAiService). */
+    val beaverNetApiKey: Flow<String> = context.aiSocialMediaDataStore.data.map { prefs ->
+        prefs[Keys.BEAVERNET_API_KEY].orEmpty()
+    }
+
+    /** Current AI Horde key (read per image request by SocialAiService). */
+    val hordeApiKey: Flow<String> = context.aiSocialMediaDataStore.data.map { prefs ->
+        prefs[Keys.HORDE_API_KEY].orEmpty()
+    }
+
+    /** Version code of an update the user tapped "Later" on, so startup checks stay quiet about it. */
+    val lastDismissedUpdateVersionCode: Flow<Int> = context.aiSocialMediaDataStore.data.map { prefs ->
+        prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] ?: 0
+    }
+
+    val activeTheme: Flow<AppThemeOption> = globalSettings.map { it.activeTheme }
+
+    val hasCompletedOnboarding: Flow<Boolean> = context.aiSocialMediaDataStore.data.map { prefs ->
+        prefs[Keys.ONBOARDED] ?: false
+    }
+
+    val activeSlotId: Flow<String?> = context.aiSocialMediaDataStore.data.map { prefs ->
+        prefs[Keys.ACTIVE_SLOT_ID]
+    }
+
+    suspend fun setTheme(theme: AppThemeOption) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.THEME] = theme.name
+        }
+    }
+
+    suspend fun setPhotoGenMode(mode: PhotoGenMode) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.PHOTO_GEN_MODE] = mode.name
+        }
+    }
+
+    suspend fun setAutoReactionsEnabled(enabled: Boolean) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.AUTO_REACTIONS] = enabled
+        }
+    }
+
+    suspend fun setProactiveDmsEnabled(enabled: Boolean) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.PROACTIVE_DMS] = enabled
+        }
+    }
+
+    suspend fun setConfirmBeforeSwitchingSaves(enabled: Boolean) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.CONFIRM_SWITCH_SAVE] = enabled
+        }
+    }
+
+    suspend fun setShowTrendingTags(enabled: Boolean) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.SHOW_TRENDING_TAGS] = enabled
+        }
+    }
+
+    suspend fun setAutoCheckForUpdates(enabled: Boolean) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.AUTO_CHECK_UPDATES] = enabled
+        }
+    }
+
+    suspend fun setDismissedUpdateVersionCode(versionCode: Int) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] = versionCode
+        }
+    }
+
+    suspend fun setBeaverNetApiKey(apiKey: String) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.BEAVERNET_API_KEY] = apiKey.trim()
+        }
+    }
+
+    suspend fun setHordeApiKey(apiKey: String) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.HORDE_API_KEY] = apiKey.trim()
+        }
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.ONBOARDED] = completed
+        }
+    }
+
+    suspend fun setActiveSlotId(slotId: String?) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            if (slotId == null) prefs.remove(Keys.ACTIVE_SLOT_ID)
+            else prefs[Keys.ACTIVE_SLOT_ID] = slotId
+        }
+    }
+}

@@ -1,0 +1,39 @@
+# OS / editor
+.DS_Store
+*.iml
+.idea/
+.vscode/
+
+# Android Studio / Gradle
+.gradle/
+.kotlin/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+**/build/
+/build/
+
+# Built artifacts (published via GitHub Releases instead)
+*.apk
+*.aab
+/dist/
+
+# Signing material — NEVER commit. Back these up offline; losing the
+# upload key means existing installs can no longer be updated in place.
+*.jks
+*.keystore
+keystore.properties
+my-upload-key.jks
+debug.keystore
+
+# Secrets / local config (use GitHub Actions secrets in CI — see RELEASING.md)
+.env
+.env.*
+!.env.example
+google-services.json
+
+# Logs / misc
+*.log
+hs_err_pid*.log
+.android-preview/
