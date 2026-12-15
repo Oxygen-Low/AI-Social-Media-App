@@ -94,6 +94,16 @@ internal fun stripD20References(text: String): String {
     D20_TEXT_PATTERNS.forEach { pattern ->
         cleaned = cleaned.replace(pattern, "a dramatic turn")
     }
+    // The replacement can land next to an existing article
+    // ("at a critical success" -> "at a a dramatic turn"); collapse any
+    // run of consecutive articles down to the first one.
+    val repeatedArticle = Regex(
+        """\b(the|a|an)\s+(?:the|a|an)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    while (repeatedArticle.containsMatchIn(cleaned)) {
+        cleaned = repeatedArticle.replace(cleaned) { it.groupValues[1] }
+    }
     return cleaned
         .replace(Regex("""\s{2,}"""), " ")
         .replace(Regex("""\s+([.,;!?])"""), "$1")
