@@ -177,6 +177,19 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
 
+      - name: Cache Robolectric Android runtime
+        # Robolectric's offline runtime jar (~213 MB) is copied here by the
+        # copyRobolectricAndroidAll task in app/build.gradle.kts. Caching it
+        # keeps most runs from touching the network for it at all; the key is
+        # tied to the pinned version so bumping that version busts the cache.
+        # (If a run still has to fetch it, settings.gradle.kts routes
+        # org.robolectric through Google's Maven Central mirror to avoid the
+        # HTTP 429 rate limits we saw on Maven Central's shared CI egress.)
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/robolectric-deps
+          key: robolectric-deps-16-robolectric-13921718-i7
+
       - name: Run unit tests
         # AGP 9 only generates unit-test tasks for the debug variant.
         run: ./gradlew testDebugUnitTest --stacktrace
