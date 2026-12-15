@@ -2,6 +2,7 @@ package com.example.ai
 
 import android.graphics.Bitmap
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -180,8 +181,17 @@ class BeaverNetClient(
     private class BeaverHttpException(
         val kind: BeaverErrorKind,
         val httpCode: Int,
-        val retryAfterSeconds: Long?
-    ) : IOException("HTTP $httpCode")
+        val retryAfterSeconds: Long?,
+        detail: String = ""
+    ) : IOException(("HTTP $httpCode $detail").trim())
+
+    /** One model's failure, keeping the underlying cause for the aggregate error. */
+    private data class ModelFailure(val model: String, val kind: BeaverErrorKind, val detail: String)
+
+    private fun BeaverHttpException.failureDetail(): String = message ?: "HTTP $httpCode"
+
+    private fun Throwable.failureDetail(): String =
+        "${javaClass.simpleName}${message?.let { ": $it" } ?: ""}".take(160)
 
     private var queuedModelsCache: Set<String> = emptySet()
     private var queuedModelsCacheAtMs = 0L
@@ -196,7 +206,7 @@ class BeaverNetClient(
         maxTokens: Int = 4096
     ): String {
         var pausesLeft = MAX_KEY_PAUSES_PER_REQUEST
-        val failures = mutableListOf<Pair<String, BeaverErrorKind>>()
+        val failures = mutableListOf<ModelFailure>()
         val promptTokens = BeaverNetModels.estimatePromptTokens(system, userPrompt)
 
         while (true) {
@@ -237,7 +247,8 @@ class BeaverNetClient(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: BeaverHttpException) {
-                    failures += model to e.kind
+                    Log.w(TAG, "BeaverNet model $model failed (${e.kind})", e)
+                    failures += ModelFailure(model, e.kind, e.failureDetail())
                     when (e.kind) {
                         BeaverErrorKind.KEY_OR_QUOTA -> {
                             if (pausesLeft > 0) {
@@ -261,7 +272,8 @@ class BeaverNetClient(
                         BeaverErrorKind.TRANSIENT -> Unit
                     }
                 } catch (e: Exception) {
-                    failures += model to BeaverErrorKind.TRANSIENT
+                    Log.w(TAG, "BeaverNet model $model failed (TRANSIENT)", e)
+                    failures += ModelFailure(model, BeaverErrorKind.TRANSIENT, e.failureDetail())
                 }
             }
             if (!retryAfterPause) {
@@ -276,7 +288,7 @@ class BeaverNetClient(
         onPartial: (String) -> Unit
     ): String {
         var pausesLeft = MAX_KEY_PAUSES_PER_REQUEST
-        val failures = mutableListOf<Pair<String, BeaverErrorKind>>()
+        val failures = mutableListOf<ModelFailure>()
         val promptTokens = BeaverNetModels.estimatePromptTokens(
             messages.joinToString("\n") { it.content }
         )
@@ -321,12 +333,12 @@ class BeaverNetClient(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: BeaverHttpException) {
-                    failures += model to e.kind
+                    Log.w(TAG, "BeaverNet model $model failed (${e.kind})", e)
+                    failures += ModelFailure(model, e.kind, e.failureDetail())
                     when (e.kind) {
                         BeaverErrorKind.KEY_OR_QUOTA -> {
                             // Pausing/retrying mid-reply would restart text the user already saw.
                             if (receivedDelta) {
-                                failures += model to e.kind
                                 throw BeaverUsageExhaustedException(
                                     "the key ran out of usage mid-reply; send the message again after re-checking it"
                                 )
@@ -355,7 +367,8 @@ class BeaverNetClient(
                     }
                     if (receivedDelta) throw aggregateFailure(failures)
                 } catch (e: Exception) {
-                    failures += model to BeaverErrorKind.TRANSIENT
+                    Log.w(TAG, "BeaverNet model $model failed (TRANSIENT)", e)
+                    failures += ModelFailure(model, BeaverErrorKind.TRANSIENT, e.failureDetail())
                     if (receivedDelta) throw aggregateFailure(failures)
                 }
             }
@@ -386,13 +399,13 @@ class BeaverNetClient(
             "(reset it or paste a key with usage left), then press Continue to resume. " +
             "Cancelling stops this generation; anything already generated stays saved."
 
-    private fun aggregateFailure(failures: List<Pair<String, BeaverErrorKind>>): Exception {
+    private fun aggregateFailure(failures: List<ModelFailure>): Exception {
         if (failures.isEmpty()) {
             return BeaverNetException("No BeaverNet model is available for this request.")
         }
         return BeaverNetException(
             "BeaverNet request failed on all ${failures.size} model(s) " +
-                failures.joinToString { "${it.first} (${it.second})" } + "."
+                failures.joinToString { "${it.model} (${it.kind}: ${it.detail})" } + "."
         )
     }
 
@@ -465,13 +478,15 @@ class BeaverNetClient(
 
     // --- HTTP -------------------------------------------------------------------
 
-    private fun postChatCompletion(
+    // Blocking socket IO: must not run on the caller's (main) dispatcher, or
+    // Android throws NetworkOnMainThreadException before anything is sent.
+    private suspend fun postChatCompletion(
         model: String,
         key: String,
         messages: List<BeaverChatMessage>,
         imageBitmap: Bitmap?,
         maxTokens: Int
-    ): String {
+    ): String = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("model", model)
             put("messages", buildMessages(messages, imageBitmap))
@@ -496,21 +511,28 @@ class BeaverNetClient(
         val text = readBody(connection)
         connection.disconnect()
         val root = JSONObject(text)
-        val choices = root.optJSONArray("choices")
-        val content = choices?.optJSONObject(0)
-            ?.optJSONObject("message")?.optString("content").orEmpty()
+        val choice = root.optJSONArray("choices")?.optJSONObject(0)
+        // Reasoning models can return content:null (reasoning ate the token
+        // budget); opt() avoids org.json turning that into the string "null".
+        val content = (choice?.optJSONObject("message")?.opt("content") as? String).orEmpty()
         if (content.isBlank()) {
-            throw BeaverHttpException(BeaverErrorKind.TRANSIENT, code, null)
+            val finishReason = choice?.optString("finish_reason").orEmpty()
+            throw BeaverHttpException(
+                BeaverErrorKind.TRANSIENT, code, null,
+                "empty content (finish_reason=$finishReason)"
+            )
         }
-        return content
+        content
     }
 
-    private fun streamChatCompletion(
+    // Blocking socket IO: must not run on the caller's (main) dispatcher, or
+    // Android throws NetworkOnMainThreadException before anything is sent.
+    private suspend fun streamChatCompletion(
         model: String,
         key: String,
         messages: List<BeaverChatMessage>,
         onDelta: (String) -> Unit
-    ) {
+    ) = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("model", model)
             put("messages", buildMessages(messages, null))
@@ -552,8 +574,8 @@ class BeaverNetClient(
                         retryAfter
                     )
                 }
-                val delta = event.optJSONArray("choices")?.optJSONObject(0)
-                    ?.optJSONObject("delta")?.optString("content").orEmpty()
+                val delta = (event.optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("delta")?.opt("content") as? String).orEmpty()
                 if (delta.isNotEmpty()) onDelta(delta)
             }
         }
@@ -616,6 +638,7 @@ class BeaverNetClient(
     }
 
     private companion object {
+        const val TAG = "BeaverNetClient"
         const val CHAT_COMPLETIONS_URL = "https://net.beaverai.org/v1/chat/completions"
         const val QUEUE_URL = "https://net.beaverai.org/v1/queue"
         const val USER_AGENT = "AI-Social-Media-Android"
