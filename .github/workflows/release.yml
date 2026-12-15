@@ -3,12 +3,15 @@ name: Release
 # Builds a signed release APK and publishes it as a GitHub Release that the
 # in-app auto-updater (com.example.update.AppUpdateRepository) can quick-install.
 #
+#  - Push to main: publishes automatically. versionName is the latest stable
+#      release bumped by one patch (first release: 1.0.0) and versionCode is
+#      the previous release's versionCode + 1 (first release: 1). versionCode
+#      must strictly increase, which Android requires for in-place updates.
 #  - Push a version tag:  git tag v1.2.3 && git push origin v1.2.3
-#      -> versionName from the tag, versionCode = this workflow's run number
-#         (strictly increasing, which Android requires for in-place updates).
-#  - Or run manually (Actions tab -> Release -> Run workflow) for a test build:
-#      blank inputs = dev version, published as a prerelease (the updater only
-#      ever follows the latest *stable* release).
+#      -> versionName from the tag; versionCode still auto-increments.
+#  - Or run manually (Actions tab -> Release -> Run workflow): blank inputs use
+#      the same auto-generated version. Releases are always stable (never
+#      prereleases), so the auto-updater will offer them to users.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions).
 # See RELEASING.md for the exact keytool commands to create them:
@@ -19,29 +22,27 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Version name without the leading v (blank = dev build)"
+        description: "Version name without the leading v (blank = auto patch bump)"
         required: false
         type: string
       version_code:
-        description: "Version code (blank = auto-increment run number)"
+        description: "Version code (blank = previous release + 1)"
         required: false
         type: string
-      prerelease:
-        description: "Publish as prerelease (hidden from the auto-updater)"
-        required: true
-        type: boolean
-        default: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  # One release at a time so versionCode lookups can't race each other.
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -63,29 +64,63 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION_NAME: ${{ inputs.version_name }}
           INPUT_VERSION_CODE: ${{ inputs.version_code }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
-          RUN_NUMBER: ${{ github.run_number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$REF_TYPE" = "tag" ]; then
-            TAG_NAME="$REF_NAME"
-            VERSION_NAME="${TAG_NAME#v}"
-            VERSION_CODE="$RUN_NUMBER"
-            IS_PRERELEASE="false"
-          else
-            VERSION_NAME="${INPUT_VERSION_NAME:-}"
-            VERSION_CODE="${INPUT_VERSION_CODE:-}"
-            IS_PRERELEASE="${INPUT_PRERELEASE:-true}"
-            if [ -z "$VERSION_NAME" ]; then
-              VERSION_NAME="0.0.0-dev.$RUN_NUMBER"
-            fi
-            if [ -z "$VERSION_CODE" ]; then
-              VERSION_CODE="$RUN_NUMBER"
-            fi
-            TAG_NAME="v$VERSION_NAME"
+          set -euo pipefail
+
+          # versionCode must strictly increase for Android in-place updates.
+          # Derive it from the latest stable release's update.json; when there is
+          # no release yet, start at 1.
+          PREVIOUS_VERSION_CODE=0
+          LATEST_RELEASE_JSON="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null || true)"
+          LATEST_TAG="$(jq -r '.tag_name // empty' <<< "$LATEST_RELEASE_JSON")"
+          LATEST_VERSION_NAME="${LATEST_TAG#v}"
+          UPDATE_JSON_ASSET_ID="$(jq -r 'first((.assets // [])[] | select(.name == "update.json") | .id) // empty' <<< "$LATEST_RELEASE_JSON")"
+          if [ -n "$UPDATE_JSON_ASSET_ID" ]; then
+            PREVIOUS_VERSION_CODE="$(gh api -H "Accept: application/octet-stream" \
+              "repos/$GITHUB_REPOSITORY/releases/assets/$UPDATE_JSON_ASSET_ID" \
+              2>/dev/null | jq -r '.versionCode // 0' 2>/dev/null || true)"
+          fi
+          if ! [[ "$PREVIOUS_VERSION_CODE" =~ ^[0-9]+$ ]]; then
+            echo "::warning::Could not read versionCode from the previous release; treating it as 0."
+            PREVIOUS_VERSION_CODE=0
+          fi
+          if [ -z "$LATEST_TAG" ]; then
+            echo "No previous stable release found; this will be the first release."
           fi
 
-          if ! echo "$VERSION_CODE" | grep -Eq '^[0-9]+$'; then
+          # versionName: explicit tag wins, then a manual input, then a patch
+          # bump of the latest stable release (first release -> 1.0.0).
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION_NAME="${REF_NAME#v}"
+          elif [ -n "$INPUT_VERSION_NAME" ]; then
+            VERSION_NAME="$INPUT_VERSION_NAME"
+          elif [[ "$LATEST_VERSION_NAME" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            VERSION_NAME="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
+          else
+            VERSION_NAME="1.0.0"
+          fi
+
+          # Auto-bumped names must not reuse a tag that already exists.
+          if [ "$REF_TYPE" != "tag" ] && [ -z "$INPUT_VERSION_NAME" ]; then
+            while git rev-parse -q --verify "refs/tags/v$VERSION_NAME" >/dev/null; do
+              IFS=. read -r MAJOR MINOR PATCH <<< "$VERSION_NAME"
+              VERSION_NAME="$MAJOR.$MINOR.$((10#$PATCH + 1))"
+            done
+          fi
+
+          if [ -n "$INPUT_VERSION_CODE" ]; then
+            VERSION_CODE="$INPUT_VERSION_CODE"
+          else
+            VERSION_CODE=$((PREVIOUS_VERSION_CODE + 1))
+          fi
+
+          if ! [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::Version code '$VERSION_CODE' must be a positive integer."
+            exit 1
+          fi
+          if [ -n "$INPUT_VERSION_CODE" ] && [ "$VERSION_CODE" -le "$PREVIOUS_VERSION_CODE" ]; then
+            echo "::error::Version code $VERSION_CODE must be greater than the previous release's $PREVIOUS_VERSION_CODE."
             exit 1
           fi
           if ! echo "$VERSION_NAME" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$'; then
@@ -93,11 +128,16 @@ jobs:
             exit 1
           fi
 
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG_NAME="$REF_NAME"
+          else
+            TAG_NAME="v$VERSION_NAME"
+          fi
+
           echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "Releasing $TAG_NAME (versionName=$VERSION_NAME, versionCode=$VERSION_CODE, prerelease=$IS_PRERELEASE)"
+          echo "Releasing $TAG_NAME (versionName=$VERSION_NAME, versionCode=$VERSION_CODE)"
 
       - name: Check signing secrets are configured
         env:
@@ -213,7 +253,7 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: AI Social Media ${{ steps.version.outputs.version_name }}
           generate_release_notes: true
-          prerelease: ${{ steps.version.outputs.prerelease }}
+          prerelease: false
           files: dist/*
           fail_on_unmatched_files: true
         env:
