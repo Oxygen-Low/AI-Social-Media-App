@@ -153,7 +153,7 @@ private fun UpdateCommitsList(groups: List<UpdateVersionCommits>) {
                 val date = formatCommitDate(commit.dateEpochMs)
                 Text(
                     text = if (date != null) {
-                        "• ${commit.subject} — $date"
+                        "• ${commit.subject} ($date)"
                     } else {
                         "• ${commit.subject}"
                     }
