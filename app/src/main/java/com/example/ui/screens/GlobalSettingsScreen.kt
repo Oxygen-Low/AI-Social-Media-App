@@ -500,7 +500,8 @@ fun GlobalSettingsScreen(
                                         internalBackups.sumOf { it.sizeBytes }
                                     }
                                     Text(
-                                        text = "${internalBackups.size} on this device · " +
+                                        text = "${internalBackups.size} of " +
+                                            "${com.example.data.local.MAX_INTERNAL_BACKUPS} on this device · " +
                                             formatBackupSizeLabel(totalBytes),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,

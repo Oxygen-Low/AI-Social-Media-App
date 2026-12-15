@@ -13,10 +13,13 @@ in-place update when a newer signed build is published
 
 ## Your data survives updates
 
-Updates migrate the local database in place — never wipe it — and take
-automatic on-device backups before installs, restores and migrations.
-You can also export/import a full backup file (all save slots, settings,
-API keys and photos) from Global Settings → Backup & Data. Details,
+Updates migrate the local database in place — never wipe it — and a full
+backup is taken automatically every time a save slot saves (the 10 most
+recent on-device backups are kept; older ones are auto-deleted), plus
+before installs, restores and migrations. Manage/restore/delete those
+backups, or export/import a portable backup file (all save slots,
+settings, API keys and photos), from Global Settings → Backup & Data.
+Details,
 including the developer checklist for schema changes, are in
 [DATA_SAFETY.md](DATA_SAFETY.md).
 

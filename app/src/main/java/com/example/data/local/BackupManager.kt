@@ -16,9 +16,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Newest backups kept per reason, so frequent slot-save backups can never
- *  evict the rarer pre-update / pre-restore safety backups. */
-private const val MAX_INTERNAL_BACKUPS_PER_REASON = 5
+/** Hard cap on on-device zip backups (all reasons combined). When a new
+ *  backup is about to be written and the cap is reached, the oldest
+ *  backup(s) are deleted first. (Raw pre-migration database snapshots in
+ *  the same folder are a separate mechanism with their own small cap.) */
+const val MAX_INTERNAL_BACKUPS = 10
 private const val AUTO_BACKUP_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
 
 private val BACKUP_FILE_NAME_REGEX = Regex("""^backup-(.+)-\d{8}-\d{6}(?:-\d{3})?\.zip$""")
@@ -86,28 +88,42 @@ class BackupManager(
         counting.bytesWritten
     }
 
+    // Millisecond stamps must be unique even for back-to-back slot saves;
+    // guarantee monotonic stamps within this process.
+    private var lastBackupStampMs = 0L
+
+    @Synchronized
+    private fun nextBackupStamp(): String {
+        val stampMs = maxOf(System.currentTimeMillis(), lastBackupStampMs + 1)
+        lastBackupStampMs = stampMs
+        return SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date(stampMs))
+    }
+
     /**
-     * Writes a backup into files/backups/backup-<reason>-<timestamp>.zip,
-     * prunes that reason's backups to the newest
-     * [MAX_INTERNAL_BACKUPS_PER_REASON], and stamps the
-     * last-internal-backup preference (used for the weekly schedule).
-     * The timestamp carries milliseconds so back-to-back slot saves never
-     * collide on a file name.
+     * Writes a backup into files/backups/backup-<reason>-<timestamp>.zip.
+     * At most [MAX_INTERNAL_BACKUPS] on-device backups are kept: when the
+     * cap is reached, the oldest backup is auto-deleted before the new one
+     * is written (and the cap is re-asserted afterwards in case of
+     * concurrent writes). Also stamps the last-internal-backup preference
+     * (used for the weekly schedule).
      */
     suspend fun createInternalBackup(reason: String): File = withContext(Dispatchers.IO) {
         val payload = buildPayload()
         val media = BackupArchive.referencedMediaFiles(payload)
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
         val safeReason = reason.replace(Regex("[^A-Za-z0-9-]"), "-").ifBlank { "manual" }
-        val file = File(DatabaseSnapshots.backupDir(appContext), "backup-$safeReason-$stamp.zip")
+        val dir = DatabaseSnapshots.backupDir(appContext)
+
+        // Make room first: at the cap, this deletes the oldest backup(s).
+        DatabaseSnapshots.pruneBackups(dir, prefix = "backup-", keep = MAX_INTERNAL_BACKUPS - 1)
+
+        val file = File(dir, "backup-$safeReason-${nextBackupStamp()}.zip")
         FileOutputStream(file).use { out ->
             BackupArchive.writeBackupZip(payload, media, out)
         }
-        DatabaseSnapshots.pruneBackups(
-            file.parentFile!!,
-            prefix = "backup-$safeReason-",
-            keep = MAX_INTERNAL_BACKUPS_PER_REASON
-        )
+
+        // Re-assert the cap (concurrent backup writes could have raced the
+        // pre-prune above and pushed the count back over the limit).
+        DatabaseSnapshots.pruneBackups(dir, prefix = "backup-", keep = MAX_INTERNAL_BACKUPS)
         preferences.setLastInternalBackupAt(System.currentTimeMillis())
         bumpBackupsRevision()
         file

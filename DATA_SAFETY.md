@@ -66,15 +66,25 @@ pre-upgrade bytes are still on the device (debug builds:
 ## Layer 3 — Automatic zip backups (on-device)
 
 `BackupManager.createInternalBackup` writes full backups to
-`files/backups/backup-<reason>-<timestamp>.zip` (newest 5 kept), taken:
+`files/backups/backup-<reason>-<timestamp>.zip`, taken:
 
+- **every time a save slot saves** (`saveCurrentToSlot` / `startFreshInSlot`
+  in the repository, in the background after the save commits),
 - **before an app update** is handed to the system installer,
 - **before every restore** (so a restore can be undone by restoring the
   automatic backup taken just before it),
-- **weekly** in the background while the app is used.
+- **weekly** in the background while the app is used (if nothing recent),
+- **manually** via "Back up now" in Settings.
 
-Settings → Backup & Data shows the latest automatic backup and offers
-"Restore latest automatic backup".
+At most **10** on-device backups are kept in total: when a new backup is
+about to be written at the cap, the oldest one is auto-deleted first.
+(Raw pre-migration database snapshots from Layer 2 are separate and keep
+their own newest-5 cap.)
+
+Settings → Backup & Data includes a **backup manager**: every on-device
+backup listed newest-first with its reason (slot save, before update,
+before restore, weekly, manual), date and size, with per-backup
+**Restore** (behind the usual confirmation) and **Delete** actions.
 
 ## Layer 4 — Export / restore files (user-kept copies)
 
