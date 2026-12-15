@@ -98,7 +98,7 @@ fun CollapsibleLoreCard(
                     )
                     Text(
                         text = when {
-                            expanded -> "Backstory, abilities & appearance"
+                            expanded -> "Personality & voice, backstory, abilities & appearance"
                             hasLore -> "Hidden · Tap to reveal lore"
                             else -> "Hidden · Not written yet"
                         },
@@ -131,7 +131,7 @@ fun CollapsibleLoreCard(
                             text = if (hasLore) {
                                 loreDescription
                             } else {
-                                "No description yet. Add third-person background details (like \"$subjectName started in...\"), abilities, and appearance."
+                                "No description yet. Add personality and posting voice, third-person background details (like \"$subjectName started in...\"), abilities, and appearance."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (hasLore) {

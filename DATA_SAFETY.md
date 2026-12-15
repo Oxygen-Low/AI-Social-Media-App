@@ -5,7 +5,7 @@ guarantee that, and the checklist for changing the database schema.
 
 ## Why this exists
 
-The Room database (`ai_social_media_offline.db`, currently **v8**) was
+The Room database (`ai_social_media_offline.db`, currently **v9**) was
 previously built with `fallbackToDestructiveMigration(dropAllTables = true)`
 and `exportSchema = false`. Any schema change — e.g. v7 → v8 dropping two
 `history_entries` columns — silently dropped every table: profile, cast,
@@ -20,12 +20,18 @@ in its place are explicit migrations, pre-migration snapshots, and backups.
 - **7 → 8** (`MIGRATION_7_8`): recreates `history_entries` without the
   dropped `diceRollEnabled` / `d20Value` columns, copying every surviving
   column. (This is the exact v7 → v8 change in git history.)
-- **1–6 → 8** (`dataPreservingMigration`): v1–v6 predate schema export, so
+- **8 → 9** (`MIGRATION_8_9`): recreates `ai_characters` without the dropped
+  `personalityPrompt` column, merging its text into `loreDescription` (the
+  Description, where personality/voice now lives) and copying every other
+  column unchanged.
+- **1–6 → 9** (`dataPreservingMigration`): v1–v6 predate schema export, so
   their exact schemas are not in the repo. Instead of guessing, the salvage
-  migration introspects the actual tables: each v8 table is recreated and
-  every column present in the old table is copied across; columns the old
-  schema never had get their entity default. A v3 install therefore keeps
-  its profile, cast, posts, DMs and save slots instead of being wiped.
+  migration introspects the actual tables: each v9 table is recreated and
+  every column present in the old table is copied across (a legacy
+  `personalityPrompt` column is likewise merged into `loreDescription`);
+  columns the old schema never had get their entity default. A v3 install
+  therefore keeps its profile, cast, posts, DMs and save slots instead of
+  being wiped.
 - **Any other hop** (including downgrades to an older build): Room throws
   and the app refuses to open the database with the file untouched, rather
   than wiping it. Reinstalling the newer build (or a fixed build) recovers
@@ -123,7 +129,7 @@ normal migration path (with a pre-migration snapshot first).
 
 - The v1–v6 salvage migration matches columns **by name**: if an ancient
   build renamed a column or a whole table, that data takes the new column's
-  default instead of being carried over. Tables unknown to v8 are dropped.
+  default instead of being carried over. Tables unknown to v9 are dropped.
   (Still strictly better than the previous behaviour: total wipe.)
 - Media files already deleted from disk before a backup are not in the zip;
   on restore their references become placeholders.

@@ -378,7 +378,6 @@ class AiSocialMediaRepository(
         name: String,
         username: String,
         bio: String,
-        personalityPrompt: String,
         loreDescription: String,
         avatarPath: String?,
         accentIndex: Int
@@ -392,9 +391,6 @@ class AiSocialMediaRepository(
             name = cleanName,
             username = cleanHandle,
             bio = bio.trim(),
-            personalityPrompt = personalityPrompt.trim().ifBlank {
-                "Friendly, expressive, and engaged social media creator."
-            },
             loreDescription = loreDescription.trim(),
             avatarPath = avatarPath,
             accentIndex = accentIndex,
@@ -423,7 +419,6 @@ class AiSocialMediaRepository(
     suspend fun generateCharacterPortrait(
         name: String,
         bio: String,
-        personality: String,
         loreDescription: String,
         visualHint: String
     ): String {
@@ -431,7 +426,6 @@ class AiSocialMediaRepository(
         val bitmap = aiService.generateCharacterPortrait(
             name = name,
             bio = bio,
-            personality = personality,
             loreDescription = loreDescription,
             visualStyleHint = visualHint,
             universeDescription = universe
@@ -921,7 +915,7 @@ class AiSocialMediaRepository(
             name = softenDashes(autoSpec.name).ifBlank { cleanHandle },
             username = cleanHandle,
             bio = softenDashes(autoSpec.bio),
-            personalityPrompt = softenDashes(autoSpec.personalityPrompt),
+            loreDescription = softenDashes(autoSpec.loreDescription),
             avatarPath = null,
             accentIndex = (0..4).random(),
             followerCount = if (isNews) (8500..45000).random() else (45..2400).random(),

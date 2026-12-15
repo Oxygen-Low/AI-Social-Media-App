@@ -31,7 +31,6 @@ data class AiCharacterEntity(
     val name: String,
     val username: String,
     val bio: String,
-    val personalityPrompt: String,
     val loreDescription: String = "",
     val avatarPath: String? = null,
     val accentIndex: Int = 0,

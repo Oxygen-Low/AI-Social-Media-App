@@ -23,7 +23,7 @@ data class AutoAccountSpec(
     val name: String,
     val username: String,
     val bio: String,
-    val personalityPrompt: String,
+    val loreDescription: String,
     val isNewsOutlet: Boolean = false
 )
 
@@ -321,7 +321,7 @@ private fun truncateAtWordBoundary(text: String, maxChars: Int): String {
 }
 
 /**
- * Distinct speech fingerprints. When an account's stored personality is too
+ * Distinct speech fingerprints. When an account's stored description is too
  * vague to anchor a real voice (or a model invents yet another "friendly
  * local"), one of these is assigned deterministically from the account's id so
  * neighbors stop sounding interchangeable.
@@ -382,8 +382,8 @@ private val DISTINCT_COMMENT_STRUCTURES = listOf(
     "emoji-only or almost-emoji-only reaction (use at most once)"
 )
 
-internal fun isGenericVoice(personality: String): Boolean {
-    val clean = personality.trim().lowercase()
+internal fun isGenericVoice(description: String): Boolean {
+    val clean = description.trim().lowercase()
     if (clean.isBlank() || clean.length < 35) return true
     return GENERIC_VOICE_MARKERS.any { clean.contains(it) }
 }
@@ -508,8 +508,8 @@ internal fun commentDiversityBlock(commentCount: Int, hasExisting: Boolean = fal
 
 internal fun newAccountVoiceBlock(): String = """
     NEW-ACCOUNT VOICE RULES (critical):
-    - Every `newAccount` is a specific person, not a generic archetype. Its `personalityPrompt` must describe a concrete speaking style: typical sentence length, formality, favorite words/slang, emoji/punctuation habits, and 1-2 specific obsessions.
-    - Never reuse another account's personality description, bio template, verbal tic, or opener style. Generic lines such as "friendly local", "casual neighborhood regular", or "authentic universe voice" are forbidden.
+    - Every `newAccount` is a specific person, not a generic archetype. Its `loreDescription` (the account's Description: who they are, their personality and speaking voice, backstory, and appearance) must include a concrete speaking style: typical sentence length, formality, favorite words/slang, emoji/punctuation habits, and 1-2 specific obsessions.
+    - Never reuse another account's description, bio template, verbal tic, or opener style. Generic lines such as "friendly local", "casual neighborhood regular", or "authentic universe voice" are forbidden.
     - New accounts in the same response must sound unmistakably different from each other when read side by side.
 """.trimIndent()
 
@@ -561,23 +561,30 @@ class SocialAiService(
             .replace(Regex("[^a-z0-9._]"), "")
             .ifBlank { name.lowercase().replace(Regex("[^a-z0-9]"), "").take(16).ifBlank { "member" } }
         val bio = softenDashes(obj.optString("bio", "").trim().takeIf { it != "null" }.orEmpty())
-        val rawPersonality = softenDashes(obj.optString("personalityPrompt", "").trim())
-            .takeIf { it.isNotBlank() && it != "null" }
-            .orEmpty()
+        // The Description carries personality/voice now. Accept the legacy
+        // `personalityPrompt` key too and merge it in, in case a model still
+        // emits the old shape.
+        val rawDescription = listOf(
+            softenDashes(obj.optString("loreDescription", "").trim()),
+            softenDashes(obj.optString("personalityPrompt", "").trim())
+        )
+            .filter { it.isNotBlank() && it != "null" }
+            .distinct()
+            .joinToString(" ")
         // A generic voice is what makes a whole crowd of accounts sound like one
         // person. Replace it with a stable, specific speech style derived from
         // this account's identity so newly created accounts stay distinct.
-        val personality = if (isGenericVoice(rawPersonality)) {
+        val description = if (isGenericVoice(rawDescription)) {
             distinctiveFallbackVoice("$name|$username")
         } else {
-            rawPersonality
+            rawDescription
         }
         val isNews = obj.optBoolean("isNewsOutlet", false)
         return AutoAccountSpec(
             name = name,
             username = username,
             bio = bio,
-            personalityPrompt = personality,
+            loreDescription = description,
             isNewsOutlet = isNews
         )
     }
@@ -586,17 +593,21 @@ class SocialAiService(
 
     /**
      * Problems this guards against:
-     *  - New accounts arriving with interchangeable "friendly local" personalities.
+     *  - New accounts arriving with interchangeable "friendly local" descriptions.
      *  - One commenter's format bleeding into every comment below it in a batch.
      *
      * The prompt rules below demand distinct voices; the helpers are the
      * deterministic backstop. A style card is stable for a given account, so an
-     * account keeps the same speech pattern across posts and sessions.
+     * account keeps the same speech pattern across posts and sessions. The
+     * Description is the single source for personality/voice and backstory, so
+     * prompts receive it once, as `description=`.
      */
-    private fun voiceDescriptor(c: AiCharacterEntity): String {
-        val base = c.personalityPrompt.trim()
-            .ifBlank { "Authentic local voice in this universe." }
-        // Never rewrite a user-authored personality; only fill in vague
+    private fun descriptionDescriptor(c: AiCharacterEntity): String {
+        val base = c.loreDescription.trim()
+        if (base.isBlank()) {
+            return softenDashes(distinctiveFallbackVoice(c.id + c.username))
+        }
+        // Never rewrite a user-authored description; only fill in vague
         // model-generated ones. The stored value is untouched either way:
         // softening only affects this prompt-side copy, so legacy accounts
         // (created before generated prose was de-dashed) stop re-teaching
@@ -678,7 +689,7 @@ class SocialAiService(
                 appendLine("USER-MADE / MAIN CAST (aim for 6 to 12 comments on their posts):")
                 mainCast.forEach { c ->
                     val tag = if (c.isUserCreated) "USER-CREATED" else "Starter Cast"
-                    appendLine("- [$tag] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}")
+                    appendLine("- [$tag] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"${relationshipDescriptor(c)}")
                 }
             } else {
                 appendLine("USER-MADE / MAIN CAST: (None yet)")
@@ -686,7 +697,7 @@ class SocialAiService(
             if (newsOutlets.isNotEmpty()) {
                 appendLine("NEWS ACCOUNTS (post realistic universe & timeline news; aim for 6 to 12 comments):")
                 newsOutlets.forEach { c ->
-                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"")
+                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"")
                 }
             } else {
                 appendLine("NEWS ACCOUNTS: (None yet. Create a realistic news outlet with newAccount + isNewsOutlet=true!)")
@@ -694,7 +705,7 @@ class SocialAiService(
             if (autoRegulars.isNotEmpty()) {
                 appendLine("RECURRING COMMUNITY ACCOUNTS (auto-generated locals; aim for 2 to 5 comments on their posts):")
                 autoRegulars.forEach { c ->
-                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"")
+                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"")
                 }
             }
         }.trimEnd()
@@ -737,7 +748,7 @@ class SocialAiService(
 
         val jsonText = generateJsonText(
             prompt = prompt,
-            jsonHint = """{"posts":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"personalityPrompt":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string,"trendingTag":string|null,"visualSuitabilityScore":integer,"photoScenePrompt":string|null,"comments":[{"characterId":string|null,"newAccount":object|null,"textContent":string}]}]}""",
+            jsonHint = """{"posts":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"loreDescription":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string,"trendingTag":string|null,"visualSuitabilityScore":integer,"photoScenePrompt":string|null,"comments":[{"characterId":string|null,"newAccount":object|null,"textContent":string}]}]}""",
             maxTokens = 8192
         )
 
@@ -854,7 +865,7 @@ class SocialAiService(
                     c.isAutoGenerated -> "Community Regular"
                     else -> "Starter Cast"
                 }
-                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"${relationshipDescriptor(c)}"
             }
         }
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
@@ -919,7 +930,7 @@ class SocialAiService(
         // The post's image is attached only here, for comments reacting to that exact post.
         val jsonText = generateJsonText(
             prompt = promptText,
-            jsonHint = """{"comments":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"personalityPrompt":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string}],"extraLikes":integer,"resultSummary":string,"impactSummary":string,"relationshipImpacts":[{"characterId":string,"scoreDelta":integer,"newTitle":string,"sentiment":string,"thought":string}]}""",
+            jsonHint = """{"comments":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"loreDescription":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string}],"extraLikes":integer,"resultSummary":string,"impactSummary":string,"relationshipImpacts":[{"characterId":string,"scoreDelta":integer,"newTitle":string,"sentiment":string,"thought":string}]}""",
             maxTokens = 4096,
             imageBitmap = postBitmap
         )
@@ -1177,7 +1188,7 @@ class SocialAiService(
         }
 
         val accountSummary = eligibleCharacters.filter { it.isUserCreated }.take(16).joinToString("\n") { c ->
-            "- [USER-CREATED] id=\"${c.id}\", ${c.name} (@${c.username}): ${voiceDescriptor(c).take(140)}${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+            "- [USER-CREATED] id=\"${c.id}\", ${c.name} (@${c.username}): ${descriptionDescriptor(c).take(300)}${relationshipDescriptor(c)}"
         }.ifBlank { "(No custom accounts yet. Center the outcome on the active user and the universe)" }
 
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
@@ -1322,7 +1333,7 @@ class SocialAiService(
                     c.isAutoGenerated -> "Community Regular"
                     else -> "Starter Cast"
                 }
-                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", voice=\"${voiceDescriptor(c)}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", description=\"${descriptionDescriptor(c)}\"${relationshipDescriptor(c)}"
             }
         }
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
@@ -1393,7 +1404,7 @@ class SocialAiService(
 
         val jsonText = generateJsonText(
             prompt = prompt,
-            jsonHint = """{"comments":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"personalityPrompt":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string}],"relationshipImpacts":[{"characterId":string,"scoreDelta":integer,"newTitle":string,"sentiment":string,"thought":string}]}""",
+            jsonHint = """{"comments":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"loreDescription":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string}],"relationshipImpacts":[{"characterId":string,"scoreDelta":integer,"newTitle":string,"sentiment":string,"thought":string}]}""",
             maxTokens = 2048,
             imageBitmap = postBitmap
         )
@@ -1432,8 +1443,7 @@ class SocialAiService(
             Generate a punchy, memorable 2 to 4 word random relationship title for ${character.name} (@${character.username}) toward ${userProfile.name} (@${userProfile.username}).
             Universe: $universe
             Character bio: ${character.bio}
-            Character personality: ${voiceDescriptor(character)}
-            ${if (character.loreDescription.isNotBlank()) "Character background description: ${character.loreDescription}" else ""}
+            Character description (personality & voice, backstory, appearance): ${descriptionDescriptor(character)}
             ${if (userProfile.loreDescription.isNotBlank()) "Player background description: ${userProfile.loreDescription}" else ""}
             Current relationship bar: $signedScore / 100 (previous title: "${character.relationshipTitle}")
             Requested archetype/type: ${titleType.label}
@@ -1495,8 +1505,7 @@ class SocialAiService(
             
             You are ${character.name} (@${character.username}), living in the universe above and chatting in a private social media DM.
             Your bio: "${character.bio}"
-            Your personality & voice: ${voiceDescriptor(character)}
-            ${if (character.loreDescription.isNotBlank()) "Your factual background description (origin, abilities, appearance): \"${character.loreDescription}\"" else ""}
+            Your description (personality & voice, backstory, abilities, appearance): ${descriptionDescriptor(character)}
             
             You are chatting with ${userProfile.name} (@${userProfile.username}).
             Their bio: "${userProfile.bio}"
@@ -1561,7 +1570,7 @@ class SocialAiService(
                 c.isAutoGenerated -> "Community Regular"
                 else -> "Starter Cast"
             }
-            "- [$kind] id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+            "- [$kind] id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"${relationshipDescriptor(c)}"
         }
 
         val prompt = """
@@ -1657,7 +1666,6 @@ class SocialAiService(
     suspend fun generateCharacterPortrait(
         name: String,
         bio: String,
-        personality: String,
         loreDescription: String,
         visualStyleHint: String,
         universeDescription: String
@@ -1667,8 +1675,7 @@ class SocialAiService(
             Editorial candid portrait photograph of $name for a social media profile avatar.
             Universe setting: $universe
             Bio context: $bio
-            Vibe: $personality
-            ${if (loreDescription.isNotBlank()) "Character background, appearance & abilities description: $loreDescription" else ""}
+            ${if (loreDescription.isNotBlank()) "Character description (personality, background, appearance & abilities): $loreDescription" else ""}
             Visual details: ${visualStyleHint.ifBlank { "soft natural lighting, shallow depth of field, authentic warm expression matching the universe" }}
             Square headshot/bust portrait, crisp natural photography, no text or borders.
         """.trimIndent()

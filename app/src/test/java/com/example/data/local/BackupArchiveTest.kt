@@ -29,7 +29,7 @@ class BackupArchiveTest {
         )
         val character = AiCharacterEntity(
             id = "char_maya", name = "Maya Chen", username = "maya.atelier", bio = "bio",
-            personalityPrompt = "warm", avatarPath = postImage.absolutePath,
+            loreDescription = "warm", avatarPath = postImage.absolutePath,
             accentIndex = 2, followerCount = 4820, relationshipScore = 12,
             relationshipTitle = "Friend", createdAt = 1000L
         )

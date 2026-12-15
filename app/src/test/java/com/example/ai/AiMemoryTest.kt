@@ -28,7 +28,7 @@ class AiMemoryTest {
         name = "Maya Chen",
         username = "maya.atelier",
         bio = "Ceramics and coffee.",
-        personalityPrompt = "Warm and observant.",
+        loreDescription = "Warm and observant.",
         isUserCreated = true,
         relationshipScore = 42,
         relationshipTitle = "Close Friend",
@@ -39,7 +39,7 @@ class AiMemoryTest {
         name = "Leo Park",
         username = "leopark",
         bio = "Film and design.",
-        personalityPrompt = "Dry and witty.",
+        loreDescription = "Dry and witty.",
         createdAt = now - 800_000L
     )
 

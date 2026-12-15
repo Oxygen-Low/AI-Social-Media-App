@@ -81,6 +81,8 @@ class DatabaseMigrationTest {
                 assertEquals("lore", dao.getUserProfileOnce()?.loreDescription)
                 val characters = dao.getAllCharactersOnce()
                 assertEquals(1, characters.size)
+                // v8 -> v9: the personality text moved into the description.
+                assertEquals("warm", characters.single().loreDescription)
                 assertEquals(42, characters.single().relationshipScore)
                 assertEquals("Close Friend", characters.single().relationshipTitle)
                 assertEquals(1, dao.getAllPostsOnce().size)
@@ -93,6 +95,46 @@ class DatabaseMigrationTest {
                 assertEquals("Pier Art Walk", history.title)
                 assertEquals("Join in", history.selectedOptionLabel)
                 assertEquals(4000L, history.createdAt)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun migrate8To9MergesPersonalityIntoDescription() {
+        createOldDatabase(
+            TEST_DB_NAME, version = 8,
+            statements = V8_DDL + listOf(
+                V8_HISTORY_DDL_FOR_TEST,
+                "INSERT INTO user_profile VALUES (1, 'Alex Rivera', 'alex.rivera', 'bio text', NULL, 'universe', 'lore', 111)",
+                "INSERT INTO ai_characters VALUES ('char_both', 'Both Case', 'both.case', 'bio', 'Warm and witty.', 'Started by the pier.', NULL, 1, 100, 1, 0, 1, 0, 1, 7, 'Friend', 1000)",
+                "INSERT INTO ai_characters VALUES ('char_voice_only', 'Voice Only', 'voice.only', 'bio', 'Dry courier voice.', '', NULL, 2, 200, 1, 1, 1, 0, 0, 0, 'New Acquaintance', 1100)",
+                "INSERT INTO ai_characters VALUES ('char_lore_only', 'Lore Only', 'lore.only', 'bio', '', 'Only lore here.', NULL, 3, 300, 0, 0, 1, 0, 0, 0, 'New Acquaintance', 1200)"
+            )
+        )
+
+        val db = openRoom(TEST_DB_NAME)
+        try {
+            runBlocking {
+                val byId = db.aiSocialMediaDao().getAllCharactersOnce().associateBy { it.id }
+                assertEquals(3, byId.size)
+                // Both texts survive, personality first; nothing is dropped.
+                assertEquals(
+                    "Warm and witty. Started by the pier.",
+                    byId.getValue("char_both").loreDescription
+                )
+                assertEquals("Dry courier voice.", byId.getValue("char_voice_only").loreDescription)
+                assertEquals("Only lore here.", byId.getValue("char_lore_only").loreDescription)
+                // Every other field is copied unchanged.
+                val both = byId.getValue("char_both")
+                assertEquals("Both Case", both.name)
+                assertEquals(1, both.accentIndex)
+                assertEquals(100, both.followerCount)
+                assertEquals(true, both.isUserCreated)
+                assertEquals(7, both.relationshipScore)
+                assertEquals("Friend", both.relationshipTitle)
+                assertEquals(1000L, both.createdAt)
             }
         } finally {
             db.close()
@@ -131,6 +173,8 @@ class DatabaseMigrationTest {
 
                 val character = dao.getAllCharactersOnce().single()
                 assertEquals("Old Cast", character.name)
+                // Legacy personality column is merged into the description.
+                assertEquals("prompt", character.loreDescription)
                 assertEquals(3, character.accentIndex)
                 assertEquals(0, character.relationshipScore)
                 assertEquals("New Acquaintance", character.relationshipTitle)
@@ -162,7 +206,7 @@ class DatabaseMigrationTest {
         val snapshot = DatabaseSnapshots.snapshotBeforeMigration(context)
         assertNotNull(snapshot)
         assertTrue(snapshot!!.exists())
-        assertTrue(snapshot.name.contains("v7-to-v8"))
+        assertTrue(snapshot.name.contains("v7-to-v9"))
         val snapshotVersion = SQLiteDatabase.openDatabase(
             snapshot.absolutePath, null, SQLiteDatabase.OPEN_READONLY
         ).use { it.version }
@@ -221,5 +265,7 @@ class DatabaseMigrationTest {
             "CREATE TABLE IF NOT EXISTS `direct_messages` (`id` TEXT NOT NULL, `characterId` TEXT NOT NULL, `isFromUser` INTEGER NOT NULL, `textContent` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
         const val CREATE_SAVE_SLOTS_V8_FOR_TEST =
             "CREATE TABLE IF NOT EXISTS `save_slots` (`id` TEXT NOT NULL, `slotNumber` INTEGER NOT NULL, `title` TEXT NOT NULL, `notes` TEXT NOT NULL, `universeDescription` TEXT NOT NULL, `isEmpty` INTEGER NOT NULL, `previewUserName` TEXT NOT NULL, `previewUserUsername` TEXT NOT NULL, `previewUserAvatarPath` TEXT, `characterCount` INTEGER NOT NULL, `postCount` INTEGER NOT NULL, `messageCount` INTEGER NOT NULL, `themeName` TEXT NOT NULL, `snapshotJson` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+        const val V8_HISTORY_DDL_FOR_TEST =
+            "CREATE TABLE IF NOT EXISTS `history_entries` (`id` TEXT NOT NULL, `entryType` TEXT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `resultDescription` TEXT NOT NULL, `impactSummary` TEXT NOT NULL, `optionsJson` TEXT NOT NULL, `selectedOptionIndex` INTEGER NOT NULL, `selectedOptionLabel` TEXT NOT NULL, `accountThoughtsJson` TEXT NOT NULL, `linkedPostId` TEXT, `trendingTag` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`))"
     }
 }

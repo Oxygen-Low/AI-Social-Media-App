@@ -1469,7 +1469,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         name: String,
         username: String,
         bio: String,
-        personalityPrompt: String,
         loreDescription: String,
         pickedImageUri: Uri?,
         currentAvatarPath: String?,
@@ -1487,7 +1486,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 name = name,
                 username = username,
                 bio = bio,
-                personalityPrompt = personalityPrompt,
                 loreDescription = loreDescription,
                 avatarPath = resolvedPath,
                 accentIndex = accentIndex
@@ -1506,7 +1504,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     fun generateAiPortraitForCharacter(
         name: String,
         bio: String,
-        personality: String,
         loreDescription: String,
         visualHint: String
     ) {
@@ -1517,7 +1514,6 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 val path = repository.generateCharacterPortrait(
                     name = name.ifBlank { "New Creator" },
                     bio = bio,
-                    personality = personality,
                     loreDescription = loreDescription,
                     visualHint = visualHint
                 )

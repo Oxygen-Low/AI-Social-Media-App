@@ -45,7 +45,6 @@ object SlotSnapshotCodec {
                     put("name", c.name)
                     put("username", c.username)
                     put("bio", c.bio)
-                    put("personalityPrompt", c.personalityPrompt)
                     put("loreDescription", c.loreDescription)
                     put("avatarPath", c.avatarPath ?: JSONObject.NULL)
                     put("accentIndex", c.accentIndex)
@@ -171,8 +170,12 @@ object SlotSnapshotCodec {
                     name = c.getString("name"),
                     username = c.getString("username"),
                     bio = c.optString("bio", ""),
-                    personalityPrompt = c.optString("personalityPrompt", ""),
-                    loreDescription = c.optString("loreDescription", ""),
+                    // Older snapshots/backups stored personality separately;
+                    // it now lives in the description, so merge it in.
+                    loreDescription = mergeLegacyPersonality(
+                        personality = c.optString("personalityPrompt", ""),
+                        loreDescription = c.optString("loreDescription", "")
+                    ),
                     avatarPath = c.optNullableString("avatarPath"),
                     accentIndex = c.optInt("accentIndex", 0),
                     followerCount = c.optInt("followerCount", 1200),
@@ -279,6 +282,17 @@ object SlotSnapshotCodec {
             historyEntries = historyEntries,
             themeName = themeName
         )
+    }
+
+    /** Pre-v9 snapshots kept personality in its own key; fold it into the
+     *  description (personality first) unless it is already part of it. */
+    private fun mergeLegacyPersonality(personality: String, loreDescription: String): String {
+        val voice = personality.trim()
+        if (voice.isBlank()) return loreDescription
+        val description = loreDescription.trim()
+        if (description.isBlank()) return voice
+        if (description.contains(voice)) return loreDescription
+        return "$voice $description"
     }
 
     private fun JSONObject.optNullableString(key: String): String? {

@@ -687,16 +687,15 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
             existing = editingCharacter,
             portraitGenState = portraitGenState,
             generatedPortraitPath = generatedPortraitPath,
-            onGeneratePortrait = { name, bio, personality, loreDescription, hint ->
-                viewModel.generateAiPortraitForCharacter(name, bio, personality, loreDescription, hint)
+            onGeneratePortrait = { name, bio, loreDescription, hint ->
+                viewModel.generateAiPortraitForCharacter(name, bio, loreDescription, hint)
             },
-            onSave = { existingId, name, username, bio, personality, loreDescription, pickedUri, currentPath, accentIdx ->
+            onSave = { existingId, name, username, bio, loreDescription, pickedUri, currentPath, accentIdx ->
                 viewModel.saveCharacter(
                     existingId = existingId,
                     name = name,
                     username = username,
                     bio = bio,
-                    personalityPrompt = personality,
                     loreDescription = loreDescription,
                     pickedImageUri = pickedUri,
                     currentAvatarPath = currentPath,

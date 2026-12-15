@@ -68,7 +68,7 @@ class AutosaveToActiveSlotTest {
         dao.upsertCharacter(
             AiCharacterEntity(
                 id = "char_1", name = "Maya", username = "maya",
-                bio = "maya bio", personalityPrompt = "warm",
+                bio = "maya bio", loreDescription = "warm",
                 isUserCreated = true, createdAt = 500L
             )
         )
@@ -180,7 +180,7 @@ class AutosaveToActiveSlotTest {
             // Re-saving the identical character changes nothing.
             repository.upsertCharacter(
                 existingId = "char_1", name = "Maya", username = "maya",
-                bio = "maya bio", personalityPrompt = "warm", loreDescription = "",
+                bio = "maya bio", loreDescription = "warm",
                 avatarPath = null, accentIndex = 0
             )
 
