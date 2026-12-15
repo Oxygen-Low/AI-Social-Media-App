@@ -71,6 +71,12 @@ data class ResolvedEventOutcome(
     val shortPopupSummary: String
 )
 
+/** Counts reported after [AiSocialMediaRepository.resetCurrentTimeline]. */
+data class ResetTimelineOutcome(
+    val keptCharacterCount: Int,
+    val removedCharacterCount: Int
+)
+
 private data class CommentTopUpPlan(
     val post: SocialPostEntity,
     val author: AiCharacterEntity,
@@ -747,6 +753,95 @@ class AiSocialMediaRepository(
                 val fallback = dao.getAllSaveSlotsOnce().firstOrNull { !it.isEmpty }?.id
                 preferences.setActiveSlotId(fallback)
             }
+        }
+    }
+
+    /**
+     * Resets the current (active-slot) timeline in place: every post, comment,
+     * DM and history entry (events & post impacts) is deleted — which also
+     * empties the AI memory, since `loadAiMemory` is derived from exactly
+     * those tables — and every character the user did not create themselves
+     * (starter cast, AI-generated and news accounts) is removed.
+     *
+     * Preserved exactly: the user profile (including its universe and lore
+     * descriptions and avatar) and the user's own custom characters
+     * (`isUserCreated`), except that each kept character's relationship is
+     * reset to score 0 / "New Acquaintance". Other save slots are untouched:
+     * only the live workspace and the active slot's snapshot are rewritten.
+     *
+     * A full internal backup ("pre-reset") is written first, under
+     * [slotSaveMutex], so the reset can be undone from Settings → Backup &
+     * Data; if that backup fails the reset aborts before anything is
+     * overwritten (same policy as a backup restore). Post images and removed
+     * characters' avatars are deleted from the media store unless the user
+     * profile, a kept character, or another save slot still references them.
+     */
+    suspend fun resetCurrentTimeline(): ResetTimelineOutcome {
+        return slotSaveMutex.withLock {
+            backupManager.createInternalBackup("pre-reset")
+
+            val user = dao.getUserProfileOnce()
+            val allCharacters = dao.getAllCharactersOnce()
+            val keptCharacters = allCharacters
+                .filter { it.isUserCreated }
+                .map {
+                    it.copy(
+                        relationshipScore = 0,
+                        relationshipTitle = "New Acquaintance"
+                    )
+                }
+            val removedCharacters = allCharacters.filter { !it.isUserCreated }
+
+            // Media owned by things being cleared; anything still referenced
+            // by the preserved profile/characters or another slot survives
+            // (see the cleanup below, after the active slot is rewritten).
+            val mediaCandidates = (
+                dao.getAllPostsOnce().mapNotNull { it.imagePath } +
+                    removedCharacters.mapNotNull { it.avatarPath }
+                ).distinct()
+
+            val snapshot = WorkspaceSnapshot(
+                userProfile = user,
+                characters = keptCharacters,
+                posts = emptyList(),
+                comments = emptyList(),
+                messages = emptyList(),
+                historyEntries = emptyList(),
+                themeName = preferences.activeTheme.first().name
+            )
+            dao.replaceWorkspace(snapshot)
+
+            // Write the reset workspace into the active slot directly: the
+            // autosave helper would try to take slotSaveMutex again. No
+            // slot-save backup afterwards — the pre-reset backup above is
+            // the undo path, and a second backup would just waste a slot
+            // in the capped on-device list on an empty timeline.
+            val activeSlotId = preferences.activeSlotId.first()?.takeIf { it.isNotBlank() }
+            if (activeSlotId != null) {
+                writeCurrentSnapshotToSlotLocked(activeSlotId, activateSlot = false)
+            }
+
+            val keptMediaPaths = buildSet {
+                user?.avatarPath?.let { add(it) }
+                keptCharacters.forEach { it.avatarPath?.let { path -> add(path) } }
+            }
+            val slotSnapshots = dao.getAllSaveSlotsOnce().map { it.snapshotJson }
+            mediaCandidates.forEach { path ->
+                if (path in keptMediaPaths) return@forEach
+                // Slot snapshots are JSON, so a path appears there in its
+                // escaped form (e.g. Windows backslashes doubled) as well
+                // as raw; either match means another timeline still uses it.
+                val escapedPath = path.replace("\\", "\\\\").replace("\"", "\\\"")
+                if (slotSnapshots.any { it.contains(path) || it.contains(escapedPath) }) {
+                    return@forEach
+                }
+                mediaStore.deleteFile(path)
+            }
+
+            ResetTimelineOutcome(
+                keptCharacterCount = keptCharacters.size,
+                removedCharacterCount = removedCharacters.size
+            )
         }
     }
 

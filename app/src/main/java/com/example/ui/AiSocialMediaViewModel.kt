@@ -488,6 +488,51 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    private val _isResettingTimeline = MutableStateFlow(false)
+    val isResettingTimeline: StateFlow<Boolean> = _isResettingTimeline.asStateFlow()
+
+    /**
+     * "Reset Timeline" (Menu): wipes the active timeline's posts, comments,
+     * DMs, events/history and AI memory and removes every character the user
+     * didn't create, keeping their profile, universe description and custom
+     * characters (relationships reset). The repository takes a pre-reset
+     * safety backup first, so a failed backup aborts the reset untouched.
+     */
+    fun resetCurrentTimeline() {
+        if (_isResettingTimeline.value || _isBackupBusy.value) return
+        viewModelScope.launch {
+            _isResettingTimeline.value = true
+            try {
+                val outcome = repository.resetCurrentTimeline()
+                // Drop in-memory views of the wiped timeline (none of these
+                // are persisted, so they would otherwise linger as ghosts).
+                _selectedTag.value = null
+                _unreadDmCharacterIds.value = emptySet()
+                _streamingDmText.value = null
+                _eventModalState.value = EventModalState.Closed
+                clearPortraitGenState()
+                dismissTopImpactBanner()
+                val keptLabel = if (outcome.keptCharacterCount == 1) {
+                    "1 custom character"
+                } else {
+                    "${outcome.keptCharacterCount} custom characters"
+                }
+                _menuStatusMessage.value =
+                    "Timeline reset — kept your profile, universe, and $keptLabel; " +
+                        "cleared posts, comments, DMs, and events."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Timeline reset failed", e)
+                _menuStatusMessage.value =
+                    (e.localizedMessage ?: "Couldn't reset the timeline.") +
+                        " Nothing was changed."
+            } finally {
+                _isResettingTimeline.value = false
+            }
+        }
+    }
+
     fun observeCharacter(characterId: String) = repository.observeCharacter(characterId)
 
     fun observePost(postId: String) = repository.observePost(postId)

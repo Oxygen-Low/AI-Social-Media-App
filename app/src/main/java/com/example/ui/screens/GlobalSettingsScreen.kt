@@ -726,6 +726,7 @@ private fun backupReasonLabel(reason: String): String = when (reason) {
     "slot-save" -> "Save slot saved"
     "pre-update" -> "Before app update"
     "pre-restore" -> "Before restore"
+    "pre-reset" -> "Before timeline reset"
     "auto" -> "Automatic weekly"
     "manual" -> "Manual backup"
     "" -> "Backup"

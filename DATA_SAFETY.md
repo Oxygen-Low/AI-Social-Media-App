@@ -73,6 +73,8 @@ pre-upgrade bytes are still on the device (debug builds:
 - **before an app update** is handed to the system installer,
 - **before every restore** (so a restore can be undone by restoring the
   automatic backup taken just before it),
+- **before a timeline reset** from the Menu (Menu → Reset Timeline), so a
+  reset can likewise be undone by restoring that backup,
 - **weekly** in the background while the app is used (if nothing recent),
 - **manually** via "Back up now" in Settings.
 

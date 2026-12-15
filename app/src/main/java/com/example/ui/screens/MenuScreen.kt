@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
@@ -81,8 +82,10 @@ import kotlinx.coroutines.delay
 fun MenuScreen(
     userProfile: UserProfileEntity?,
     characterCount: Int,
+    customCharacterCount: Int,
     postCount: Int,
     messageCount: Int,
+    isResettingTimeline: Boolean,
     activeTheme: AppThemeOption,
     confirmBeforeSwitchingSaves: Boolean,
     saveSlots: List<SaveSlotEntity>,
@@ -99,6 +102,7 @@ fun MenuScreen(
     onRenameSlot: (slotId: String, newTitle: String, newNotes: String) -> Unit,
     onDuplicateSlot: (slotId: String) -> Unit,
     onDeleteOrClearSlot: (slotId: String) -> Unit,
+    onResetTimeline: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val ext = LocalAiSocialMediaColors.current
@@ -114,6 +118,7 @@ fun MenuScreen(
     var loadTarget by remember { mutableStateOf<SaveSlotEntity?>(null) }
     var overwriteTarget by remember { mutableStateOf<SaveSlotEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<SaveSlotEntity?>(null) }
+    var showResetDialog by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(statusMessage) {
         if (!statusMessage.isNullOrBlank()) {
@@ -362,6 +367,27 @@ fun MenuScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Save Now")
                                 }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            OutlinedButton(
+                                onClick = { showResetDialog = true },
+                                enabled = !isResettingTimeline,
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("menu_reset_timeline_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isResettingTimeline) "Resetting…" else "Reset Timeline")
                             }
                         }
                     }
@@ -637,6 +663,53 @@ fun MenuScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showResetDialog) {
+        val timelineName = activeSlot?.title ?: "this timeline"
+        val keptLabel = if (customCharacterCount == 1) {
+            "your 1 custom character"
+        } else {
+            "your $customCharacterCount custom characters"
+        }
+        AlertDialog(
+            onDismissRequest = { showResetDialog = false },
+            title = { Text("Reset $timelineName?") },
+            text = {
+                Text(
+                    "This starts this timeline over: all posts, comments, DMs, " +
+                        "events and history are cleared, starter and AI-generated " +
+                        "accounts are removed, and every relationship resets to " +
+                        "\"New Acquaintance\".\n\n" +
+                        "Kept: your profile (@${userProfile?.username ?: "you"}), " +
+                        "your universe description, and $keptLabel. Other save " +
+                        "slots are untouched.\n\n" +
+                        "A safety backup is taken first, so this can be undone " +
+                        "from Settings → Backup & Data."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetDialog = false
+                        onResetTimeline()
+                    },
+                    enabled = !isResettingTimeline,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_reset_timeline_button")
+                ) {
+                    Text("Reset Timeline")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetDialog = false }) {
                     Text("Cancel")
                 }
             }
