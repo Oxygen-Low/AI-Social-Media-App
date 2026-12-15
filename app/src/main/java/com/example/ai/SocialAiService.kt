@@ -110,6 +110,116 @@ internal fun stripD20References(text: String): String {
         .trim()
 }
 
+internal const val MAX_POST_SENTENCES = 4
+internal const val MAX_POST_CHARS = 320
+internal const val MAX_COMMENT_SENTENCES = 2
+internal const val MAX_COMMENT_CHARS = 240
+internal const val MAX_EVENT_DESCRIPTION_SENTENCES = 5
+internal const val MAX_EVENT_DESCRIPTION_CHARS = 600
+internal const val MAX_EVENT_NOTE_CHARS = 180
+internal const val MAX_EVENT_OPTION_SENTENCES = 3
+internal const val MAX_EVENT_OPTION_CHARS = 260
+internal const val MAX_EVENT_RESULT_SENTENCES = 3
+internal const val MAX_EVENT_RESULT_CHARS = 480
+internal const val MAX_SUMMARY_SENTENCES = 2
+internal const val MAX_SUMMARY_CHARS = 240
+internal const val MAX_POPUP_SUMMARY_CHARS = 260
+
+private val SENTENCE_END_ABBREVIATIONS = setOf(
+    "mr", "mrs", "ms", "dr", "st", "prof", "sr", "jr", "vs", "etc", "approx",
+    "dept", "est", "fig", "no", "inc", "ltd", "corp",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "e.g", "i.e", "u.s", "u.s.a", "u.k", "a.m", "p.m", "ph.d", "m.d"
+)
+
+/**
+ * Hard backstop for generated prose length. The prompts ask for short posts,
+ * comments, and events, but models drift longer as long examples accumulate in
+ * memory; clamping at parse time keeps what is saved (and later fed back into
+ * prompts) within the requested sentence/character budgets. Whole sentences
+ * are dropped first; only a single over-long sentence is cut, at a word
+ * boundary. Text already within both limits is returned unchanged.
+ */
+internal fun limitSentences(text: String, maxSentences: Int, maxChars: Int): String {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return ""
+    val sentenceCap = maxSentences.coerceAtLeast(1)
+    val charCap = maxChars.coerceAtLeast(1)
+
+    val sentences = splitSentences(trimmed)
+    if (trimmed.length <= charCap && sentences.size <= sentenceCap) return trimmed
+    if (trimmed.length <= charCap) return sentences.take(sentenceCap).joinToString(" ")
+
+    val kept = mutableListOf<String>()
+    var used = 0
+    for (sentence in sentences) {
+        if (kept.size >= sentenceCap) break
+        val needed = sentence.length + if (kept.isEmpty()) 0 else 1
+        if (used + needed <= charCap) {
+            kept += sentence
+            used += needed
+        } else if (kept.isEmpty()) {
+            return truncateAtWordBoundary(sentence, charCap)
+        } else {
+            break
+        }
+    }
+    return kept.joinToString(" ")
+}
+
+private fun splitSentences(text: String): List<String> {
+    val sentences = mutableListOf<String>()
+    var start = 0
+    var i = 0
+    while (i < text.length) {
+        val ch = text[i]
+        if (ch != '.' && ch != '!' && ch != '?') {
+            i++
+            continue
+        }
+        var end = i + 1
+        while (end < text.length && text[end] in ".!?") end++
+        val terminatorEnd = end
+        while (end < text.length && text[end] in "\"'”’)}]") end++
+        // No whitespace after the punctuation (decimals, URLs, "U.S.A.") is
+        // never a sentence boundary.
+        if (end < text.length && !text[end].isWhitespace()) {
+            i = end
+            continue
+        }
+        if (ch == '.' && terminatorEnd == i + 1) {
+            var tokenStart = i - 1
+            while (tokenStart >= 0 && (text[tokenStart].isLetter() || text[tokenStart] == '.')) tokenStart--
+            val token = text.substring(tokenStart + 1, i)
+            // Abbreviations ("Dr.", "e.g.") and initials ("J. Smith") do not
+            // end a sentence.
+            if (token.lowercase() in SENTENCE_END_ABBREVIATIONS ||
+                (token.length == 1 && token[0].isUpperCase())
+            ) {
+                i = end
+                continue
+            }
+        }
+        sentences += text.substring(start, end).trim()
+        start = end
+        i = end
+    }
+    val tail = text.substring(start).trim()
+    if (tail.isNotBlank()) sentences += tail
+    return sentences.filter { it.isNotBlank() }
+}
+
+private fun truncateAtWordBoundary(text: String, maxChars: Int): String {
+    if (text.length <= maxChars) return text
+    if (maxChars <= 1) return text.take(maxChars)
+    val budget = maxChars - 1
+    val cutIndex = text.lastIndexOf(' ', budget)
+    val head = (if (cutIndex > 0) text.substring(0, cutIndex) else text.substring(0, budget))
+        .trimEnd()
+        .trimEnd(',', ';', ':')
+    return head + "…"
+}
+
 class SocialAiService(
     private val beaverApiKeyProvider: suspend () -> String,
     private val hordeApiKeyProvider: suspend () -> String,
@@ -174,7 +284,11 @@ class SocialAiService(
         item: JSONObject,
         validIds: Set<String>
     ): GeneratedCommentDraft? {
-        val text = item.optString("textContent", "").trim()
+        val text = limitSentences(
+            item.optString("textContent", ""),
+            MAX_COMMENT_SENTENCES,
+            MAX_COMMENT_CHARS
+        )
         if (text.isBlank() || text == "null") return null
         val rawId = item.optString("characterId", "").trim()
             .takeIf { it.isNotBlank() && it != "null" && it in validIds }
@@ -270,14 +384,17 @@ class SocialAiService(
             
             INSTRUCTIONS:
             - Generate 2 or 3 fresh, varied posts strictly grounded in the UNIVERSE DESCRIPTION:
-              1. Include at least 1 realistic NEWS post from a News Account—either pick a matching existing NEWS ACCOUNT via characterId, OR (especially if none match the universe yet) invent a realistic universe news outlet via newAccount with `isNewsOutlet = true` (e.g., local paper, cultural wire, city bulletin, tech/colony desk). The news post must read like real journalism/breaking dispatch referencing BOTH the UNIVERSE DESCRIPTION and happenings/trends from TIMELINE MEMORY.
+              1. Include at least 1 realistic NEWS post from a News Account—either pick a matching existing NEWS ACCOUNT via characterId, OR (especially if none match the universe yet) invent a realistic universe news outlet via newAccount with `isNewsOutlet = true` (e.g., local paper, cultural wire, city bulletin, tech/colony desk). The news post must read like a brief real journalism/breaking dispatch (2 to 4 short sentences — see LENGTH LIMITS below) referencing BOTH the UNIVERSE DESCRIPTION and happenings/trends from TIMELINE MEMORY.
               2. Include 1 post from a USER-MADE / MAIN CAST account (if any exist) OR another account.
               3. Include 1 post from a brand-new auto-generated community account (`newAccount` with `isNewsOutlet = false`) or recurring community account.
+            - LENGTH LIMITS (strict — always follow; shorter is better):
+              * Each post `textContent`: **2 to 4 SHORT sentences** (aim for 2-3; NEVER more than 4) — even news posts are a brief dispatch, not a full article with extra scenes, quotes, or background.
+              * Each comment `textContent`: **1 to 2 SHORT sentences** (aim for 1; NEVER more than 2) — a quick reaction, not a paragraph.
             - COMMENT COUNTS PER POST (IMPORTANT — follow closely):
               * If the post author is USER-MADE / MAIN CAST or a NEWS ACCOUNT -> include **6 to 12** distinct, natural comments in `comments`.
               * If the post author is an AUTO-GENERATED COMMUNITY ACCOUNT -> include **2 to 5** distinct, natural comments in `comments`.
               * Mix commenters across Main Cast, Recurring Community accounts, and brand-new auto-generated universe commenters (`newAccount` with `isNewsOutlet = false`).
-            - Keep posts and comments authentic, concise, and grounded in the universe—never robotic or meta.
+            - Keep posts and comments authentic and grounded in the universe—never robotic or meta.
             - ACCOUNT MENTIONS (@handle): Accounts can naturally `@mention` other accounts from EXISTING ACCOUNTS (including USER-CREATED characters, Starter Cast, News Outlets, Community Regulars) or the active user (`@${userProfile.username}`) using their exact `@username` handle!
               * Posts can shout out, call out, question, or quote another `@username` (and news outlets can cite or `@mention` relevant accounts involved in a story).
               * Comments can `@mention` the post author, `@mention` another commenter on the same post to reply to them, or tag another `@username` from the cast. Use mentions organically where social banter makes sense.
@@ -308,7 +425,11 @@ class SocialAiService(
             val resolvedId = rawId ?: if (autoSpec == null) eligibleCharacters.getOrNull(i % eligibleCharacters.size.coerceAtLeast(1))?.id else null
             if (resolvedId == null && autoSpec == null) continue
 
-            val text = item.optString("textContent", "").trim()
+            val text = limitSentences(
+                item.optString("textContent", ""),
+                MAX_POST_SENTENCES,
+                MAX_POST_CHARS
+            )
             if (text.isBlank()) continue
 
             val tag = item.optString("trendingTag", "").trim()
@@ -436,11 +557,12 @@ class SocialAiService(
             $existingBlock
             
             Generate between $minComments and $maxComments authentic, distinct comments from accounts who fit the UNIVERSE DESCRIPTION, plus a realistic like count (10 to 90).
+            - LENGTH LIMIT (strict): each comment `textContent` is **1 to 2 SHORT sentences** (aim for 1; never more than 2) — a quick reaction, not a paragraph.
             - IMPORTANT: Whenever a USER-CREATED account comments or reacts, match their tone directly to their `relationshipWithUser` title and `-100..+100` score (warm/supportive if positive, skeptical/guarded near 0 or conflicted titles like "Disliked Friend", sharp/hostile if negative).
             - ACCOUNT-TO-ACCOUNT MENTIONS: Commenters may naturally `@mention` the post author (`@$postAuthorHandle`), other commenters in ALREADY POSTED COMMENTS, each other, or other accounts from EXISTING ACCOUNTS using their exact `@username` handle (e.g., agreeing, teasing, calling someone in, or replying directly to another commenter).
             - Mix existing accounts (using exact characterId) AND brand-new auto-generated universe accounts (set characterId to null and populate newAccount with isNewsOutlet=false).
-            - Also populate `resultSummary` (1-2 sentences describing how the feed responded), `impactSummary` (concise impact on the user's standing/timeline mood under 240 chars).
-            - For `relationshipImpacts`: ONLY include accounts from USER-CREATED ACCOUNTS above that were genuinely impacted by this post (including any USER-CREATED account `@mentioned` by the player; empty array if none exist or none were impacted). Provide `characterId`, `scoreDelta` (-25 to +25), a fresh random `newTitle` (e.g. "Disliked Friend", "Loyal Cheerleader", "Annoyed Rival"), `sentiment`, and `thought`.
+            - Also populate `resultSummary` (1-2 SHORT sentences describing how the feed responded), `impactSummary` (1-2 SHORT sentences on the impact on the user's standing/timeline mood, under 240 chars).
+            - For `relationshipImpacts`: ONLY include accounts from USER-CREATED ACCOUNTS above that were genuinely impacted by this post (including any USER-CREATED account `@mentioned` by the player; empty array if none exist or none were impacted). Provide `characterId`, `scoreDelta` (-25 to +25), a fresh random `newTitle` (e.g. "Disliked Friend", "Loyal Cheerleader", "Annoyed Rival"), `sentiment`, and `thought` (1-2 SHORT sentences).
         """.trimIndent()
 
         // The post's image is attached only here — comments reacting to that exact post.
@@ -467,8 +589,16 @@ class SocialAiService(
                 comments.add(it)
             }
         }
-        val resultSummary = root.optString("resultSummary", "").trim()
-        val impactSummary = root.optString("impactSummary", "").trim()
+        val resultSummary = limitSentences(
+            root.optString("resultSummary", ""),
+            MAX_SUMMARY_SENTENCES,
+            MAX_SUMMARY_CHARS
+        )
+        val impactSummary = limitSentences(
+            root.optString("impactSummary", ""),
+            MAX_SUMMARY_SENTENCES,
+            MAX_SUMMARY_CHARS
+        )
         val impacts = parseRelationshipImpacts(root.optJSONArray("relationshipImpacts"), userCreatedIds)
         return GeneratedReactionBatch(
             extraLikes = extraLikes,
@@ -490,8 +620,13 @@ class SocialAiService(
                 val obj = arr.optJSONObject(i) ?: continue
                 val charId = obj.optString("characterId", "").trim()
                 if (charId.isBlank() || charId !in userCreatedIds || !seenIds.add(charId)) continue
-                val thought = obj.optString("thought", "").trim()
-                if (thought.isBlank() || thought == "null") continue
+                val rawThought = obj.optString("thought", "").trim()
+                if (rawThought.isBlank() || rawThought == "null") continue
+                val thought = limitSentences(
+                    rawThought,
+                    MAX_SUMMARY_SENTENCES,
+                    MAX_SUMMARY_CHARS
+                )
                 val delta = obj.optInt("scoreDelta", 0).coerceIn(-35, 35)
                 val newTitle = obj.optString("newTitle", "").trim().takeIf { it != "null" }.orEmpty()
                 val sentiment = obj.optString("sentiment", "Impacted").trim()
@@ -539,10 +674,13 @@ class SocialAiService(
             $memoryBlock
             
             REQUIREMENTS:
-            - Create 1 compelling random event (`title`, `description`, `involvedNote`) that feels natural and exciting for this specific universe, weaving in player/character origins, abilities, or appearance from their backgroundDescription where relevant.
+            - Create 1 compelling random event that feels natural and exciting for this specific universe, weaving in player/character origins, abilities, or appearance from their backgroundDescription where relevant:
+              * `title`: one short phrase.
+              * `description`: **3 to 5 sentences total** (aim for 4; NEVER more than 5) — vivid but tight: the setup, what just changed / the twist, and why it matters now. No extra backstory paragraphs or scene-setting padding.
+              * `involvedNote`: at most 1 short sentence naming who or what is involved (or empty if none).
             - Continue established storylines where it feels natural, and escalate consequences of past player choices instead of ignoring them.
-            - Provide **exactly 3** distinct `options` (`title`, `description`, `toneHint`) representing meaningfully different ways ${userProfile.name} can respond.
-            - Keep descriptions concise, vivid, and grounded in the universe.
+            - Provide **exactly 3** distinct `options` representing meaningfully different ways ${userProfile.name} can respond. Each option: `title` one short phrase; `description` **1 to 3 SHORT sentences** (aim for 1-2) saying what the player does and its immediate hook — do NOT narrate the outcome (that comes after they choose); `toneHint` a word or two.
+            - Keep everything tight, vivid, and grounded in the universe. Brevity is strict: when in doubt, cut a sentence rather than add one.
         """.trimIndent()
 
         val jsonText = generateJsonText(
@@ -557,15 +695,27 @@ class SocialAiService(
 
         val root = JSONObject(jsonText)
         val title = root.optString("title", "Unexpected Twist").trim().ifBlank { "Unexpected Twist" }
-        val description = root.optString("description", "").trim()
-        val involvedNote = root.optString("involvedNote", "").trim().takeIf { it != "null" }.orEmpty()
+        val description = limitSentences(
+            root.optString("description", ""),
+            MAX_EVENT_DESCRIPTION_SENTENCES,
+            MAX_EVENT_DESCRIPTION_CHARS
+        )
+        val involvedNote = limitSentences(
+            root.optString("involvedNote", "").trim().takeIf { it != "null" }.orEmpty(),
+            MAX_SUMMARY_SENTENCES,
+            MAX_EVENT_NOTE_CHARS
+        )
         val optionsArr = root.optJSONArray("options")
         val options = mutableListOf<EventOptionSpec>()
         if (optionsArr != null) {
             for (i in 0 until optionsArr.length()) {
                 val obj = optionsArr.optJSONObject(i) ?: continue
                 val optTitle = obj.optString("title", "").trim()
-                val optDesc = obj.optString("description", "").trim()
+                val optDesc = limitSentences(
+                    obj.optString("description", ""),
+                    MAX_EVENT_OPTION_SENTENCES,
+                    MAX_EVENT_OPTION_CHARS
+                )
                 val tone = obj.optString("toneHint", "").trim().takeIf { it != "null" }.orEmpty()
                 if (optTitle.isNotBlank()) {
                     options.add(EventOptionSpec(optTitle, optDesc, tone))
@@ -679,10 +829,10 @@ class SocialAiService(
             $regenHint
             
             Return:
-            - `resultDescription`: 2-4 vivid sentences detailing how the choice played out (reflecting existing relationship titles/scores of user-created characters where involved, and optionally referencing/tagging relevant accounts by `@username`).
-            - `impactSummary`: 1-2 sentences describing the lasting social/universe impact (reputation, cast dynamics, buzz).
-            - `shortPopupSummary`: Under 260 characters capturing the gist of the result & impact for a top notification banner.
-            - `relationshipImpacts`: ONLY include USER-CREATED accounts from the tracking list above who were genuinely impacted by this event (empty array if none exist or none were impacted). Provide exact `characterId`, `scoreDelta` (-35 to +35), a fresh random `newTitle` reflecting the updated relationship (e.g. "Disliked Friend", "Shaken Ally", "Sworn Rival", "Ride-or-Die"), `sentiment`, and `thought`.
+            - `resultDescription`: 2-3 SHORT, vivid sentences detailing how the choice played out (never more than 3; reflecting existing relationship titles/scores of user-created characters where involved, and optionally referencing/tagging relevant accounts by `@username`).
+            - `impactSummary`: 1-2 SHORT sentences describing the lasting social/universe impact (reputation, cast dynamics, buzz).
+            - `shortPopupSummary`: Under 260 characters and at most 2 short sentences, capturing the gist of the result & impact for a top notification banner.
+            - `relationshipImpacts`: ONLY include USER-CREATED accounts from the tracking list above who were genuinely impacted by this event (empty array if none exist or none were impacted). Provide exact `characterId`, `scoreDelta` (-35 to +35), a fresh random `newTitle` reflecting the updated relationship (e.g. "Disliked Friend", "Shaken Ally", "Sworn Rival", "Ride-or-Die"), `sentiment`, and `thought` (1-2 SHORT sentences).
         """.trimIndent()
 
         val jsonText = generateJsonText(
@@ -696,13 +846,22 @@ class SocialAiService(
         }
 
         val root = JSONObject(jsonText)
-        val resultDescription = stripD20References(root.optString("resultDescription", "").trim())
-            .ifBlank { "Your decision sent a ripple across the timeline as the community reacted." }
-        val impactSummary = stripD20References(root.optString("impactSummary", "").trim())
-            .ifBlank { "The community took notice of how ${chosenOption.title} unfolded." }
-        val shortPopup = stripD20References(root.optString("shortPopupSummary", "").trim())
-            .ifBlank { resultDescription }
-            .take(300)
+        val resultDescription = limitSentences(
+            stripD20References(root.optString("resultDescription", "")),
+            MAX_EVENT_RESULT_SENTENCES,
+            MAX_EVENT_RESULT_CHARS
+        ).ifBlank { "Your decision sent a ripple across the timeline as the community reacted." }
+        val impactSummary = limitSentences(
+            stripD20References(root.optString("impactSummary", "")),
+            MAX_SUMMARY_SENTENCES,
+            MAX_SUMMARY_CHARS
+        ).ifBlank { "The community took notice of how ${chosenOption.title} unfolded." }
+        val shortPopup = limitSentences(
+            stripD20References(root.optString("shortPopupSummary", ""))
+                .ifBlank { resultDescription },
+            MAX_SUMMARY_SENTENCES,
+            MAX_POPUP_SUMMARY_CHARS
+        )
         val userCreatedIds = userCreatedList.map { it.id }.toSet()
         val impacts = parseRelationshipImpacts(root.optJSONArray("relationshipImpacts"), userCreatedIds)
             .map { impact ->
@@ -812,8 +971,8 @@ class SocialAiService(
             - If the player `@mentioned` a specific account in their reply, strongly prioritize having that mentioned account reply directly (and they can `@${userProfile.username}` back!).
             - Accounts may also naturally `@mention` `@${userProfile.username}`, the post author, other commenters in the thread, or other existing accounts by `@username` handle.
             - Match any USER-CREATED character's reply tone directly to their `relationshipWithUser` title and `-100..+100` score, and respect character/player backstory, abilities, and appearance from `backgroundDescription`.
-            - In `relationshipImpacts`, include any USER-CREATED account whose relationship shifted because of the user's comment or `@mention` (with `scoreDelta` -20..+20, a fresh random `newTitle`, `sentiment`, and `thought`), or empty array if none shifted.
-            Keep replies short and conversational.
+            - In `relationshipImpacts`, include any USER-CREATED account whose relationship shifted because of the user's comment or `@mention` (with `scoreDelta` -20..+20, a fresh random `newTitle`, `sentiment`, and `thought` in 1-2 SHORT sentences), or empty array if none shifted.
+            - LENGTH LIMIT (strict): each reply `textContent` is **1 to 2 SHORT sentences** (aim for 1; never more than 2) — a quick conversational reaction, not a paragraph.
         """.trimIndent()
 
         val jsonText = generateJsonText(
