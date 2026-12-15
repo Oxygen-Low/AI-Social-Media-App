@@ -387,6 +387,11 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             repository.maybeCreateScheduledBackup()
             refreshInternalBackupInfo()
         }
+        // Slot-save (and other automatic) backups land from the repository's
+        // background scope; refresh the manager list whenever they change.
+        viewModelScope.launch {
+            repository.internalBackupsRevision.collect { refreshInternalBackupInfo() }
+        }
     }
 
     fun clearMenuStatusMessage() {
@@ -720,8 +725,14 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     private val _internalBackupInfo = MutableStateFlow<InternalBackupInfo?>(null)
     val internalBackupInfo = _internalBackupInfo.asStateFlow()
 
+    /** Every on-device backup, newest first (Settings backup manager). */
+    private val _internalBackups = MutableStateFlow<List<InternalBackupInfo>>(emptyList())
+    val internalBackups = _internalBackups.asStateFlow()
+
     private fun refreshInternalBackupInfo() {
-        _internalBackupInfo.value = repository.latestInternalBackup()
+        val backups = repository.listInternalBackups()
+        _internalBackups.value = backups
+        _internalBackupInfo.value = backups.firstOrNull()
     }
 
     fun clearBackupStatus() {
@@ -798,8 +809,13 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     /** Offers the newest automatic on-device backup for restoration. */
     fun offerLatestInternalBackupForRestore() {
-        if (_isBackupBusy.value) return
         val info = _internalBackupInfo.value ?: repository.latestInternalBackup() ?: return
+        offerInternalBackupForRestore(info)
+    }
+
+    /** Offers one specific on-device backup (backup manager list) for restoration. */
+    fun offerInternalBackupForRestore(info: InternalBackupInfo) {
+        if (_isBackupBusy.value) return
         _backupStatusMessage.value = null
         viewModelScope.launch {
             _isBackupBusy.value = true
@@ -812,9 +828,64 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 )
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: BackupException) {
+                _backupStatusMessage.value = e.message
             } catch (e: Exception) {
                 Log.e(TAG, "Couldn't read automatic backup", e)
-                _backupStatusMessage.value = "The automatic backup couldn't be read."
+                _backupStatusMessage.value = "That backup couldn't be read."
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    /** "Back up now": writes a manual on-device backup immediately. */
+    fun createBackupNow() {
+        if (_isBackupBusy.value) return
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            _backupStatusMessage.value = null
+            try {
+                val file = repository.createInternalBackup("manual")
+                refreshInternalBackupInfo()
+                _backupStatusMessage.value =
+                    "Backup created on this device (${formatBackupSize(file.length())})."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Manual backup failed", e)
+                _backupStatusMessage.value =
+                    e.localizedMessage ?: "Backup failed. Please try again."
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    /** Deletes one on-device backup from the backup manager list. */
+    fun deleteInternalBackup(info: InternalBackupInfo) {
+        if (_isBackupBusy.value) return
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            _backupStatusMessage.value = null
+            try {
+                val deleted = withContext(Dispatchers.IO) {
+                    repository.deleteInternalBackup(info.file)
+                }
+                if (deleted) {
+                    if (_pendingBackupRestore.value?.sourceFile == info.file) {
+                        _pendingBackupRestore.value = null
+                    }
+                    refreshInternalBackupInfo()
+                    _backupStatusMessage.value = "Backup deleted."
+                } else {
+                    _backupStatusMessage.value = "That backup couldn't be deleted."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Backup delete failed", e)
+                _backupStatusMessage.value = "That backup couldn't be deleted."
             } finally {
                 _isBackupBusy.value = false
             }

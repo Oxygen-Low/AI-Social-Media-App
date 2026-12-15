@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -20,8 +21,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.rounded.Check
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -85,13 +89,15 @@ fun GlobalSettingsScreen(
     onHordeApiKeyChange: (String) -> Unit = {},
     onExportBackupToUri: (Uri) -> Unit = {},
     onImportBackupFileChosen: (Uri) -> Unit = {},
-    onRestoreLatestInternalBackup: () -> Unit = {},
+    onCreateBackupNow: () -> Unit = {},
+    onRestoreInternalBackup: (InternalBackupInfo) -> Unit = {},
+    onDeleteInternalBackup: (InternalBackupInfo) -> Unit = {},
     onConfirmRestoreBackup: () -> Unit = {},
     onCancelRestoreBackup: () -> Unit = {},
     pendingBackupRestore: PendingBackupRestore? = null,
     backupStatusLabel: String? = null,
     isBackupBusy: Boolean = false,
-    internalBackupInfo: InternalBackupInfo? = null,
+    internalBackups: List<InternalBackupInfo> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val ext = LocalAiSocialMediaColors.current
@@ -409,33 +415,36 @@ fun GlobalSettingsScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "App updates migrate your saves in place, and a safety " +
-                                    "backup is kept on this device before updates and restores. " +
-                                    "Export a file to keep a copy anywhere — it includes all " +
-                                    "save slots, settings, API keys and photos, so keep it private.",
+                                text = "App updates migrate your saves in place, and a full " +
+                                    "backup is kept on this device every time a save slot " +
+                                    "saves, and before updates and restores. Export a file to " +
+                                    "keep a copy anywhere — it includes all save slots, " +
+                                    "settings, API keys and photos, so keep it private.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.height(12.dp))
 
-                            if (internalBackupInfo != null) {
-                                val whenText = remember(internalBackupInfo.createdAtEpochMs) {
+                            val latestBackup = internalBackups.firstOrNull()
+                            if (latestBackup != null) {
+                                val whenText = remember(latestBackup.createdAtEpochMs) {
                                     DateFormat.getDateTimeInstance(
                                         DateFormat.MEDIUM, DateFormat.SHORT
-                                    ).format(Date(internalBackupInfo.createdAtEpochMs))
+                                    ).format(Date(latestBackup.createdAtEpochMs))
                                 }
-                                val sizeText = remember(internalBackupInfo.sizeBytes) {
-                                    formatBackupSizeLabel(internalBackupInfo.sizeBytes)
+                                val sizeText = remember(latestBackup.sizeBytes) {
+                                    formatBackupSizeLabel(latestBackup.sizeBytes)
                                 }
                                 Text(
-                                    text = "Latest automatic backup: $whenText · $sizeText",
+                                    text = "Latest backup: $whenText · $sizeText",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.testTag("backup_internal_info")
                                 )
                             } else {
                                 Text(
-                                    text = "No automatic backup yet — one is made before app " +
+                                    text = "No backups on this device yet — one is made " +
+                                        "automatically every time a save slot saves, before " +
                                         "updates and restores, and weekly while you play.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -469,14 +478,53 @@ fun GlobalSettingsScreen(
                                 }
                             }
 
-                            if (internalBackupInfo != null) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                TextButton(
-                                    onClick = onRestoreLatestInternalBackup,
-                                    enabled = !isBackupBusy,
-                                    modifier = Modifier.testTag("restore_internal_backup_button")
+                            Spacer(modifier = Modifier.height(6.dp))
+                            TextButton(
+                                onClick = onCreateBackupNow,
+                                enabled = !isBackupBusy,
+                                modifier = Modifier.testTag("create_backup_now_button")
+                            ) {
+                                Text("Back up now")
+                            }
+
+                            if (internalBackups.isNotEmpty()) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = ext.cardBorder)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "Backup manager",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    val totalBytes = remember(internalBackups) {
+                                        internalBackups.sumOf { it.sizeBytes }
+                                    }
+                                    Text(
+                                        text = "${internalBackups.size} on this device · " +
+                                            formatBackupSizeLabel(totalBytes),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.testTag("backup_manager_summary")
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Column(
+                                    modifier = Modifier
+                                        .heightIn(max = 360.dp)
+                                        .verticalScroll(rememberScrollState())
+                                        .testTag("backup_list")
                                 ) {
-                                    Text("Restore latest automatic backup")
+                                    internalBackups.forEachIndexed { index, info ->
+                                        BackupManagerRow(
+                                            info = info,
+                                            enabled = !isBackupBusy,
+                                            onRestore = { onRestoreInternalBackup(info) },
+                                            onDelete = { onDeleteInternalBackup(info) }
+                                        )
+                                        if (index < internalBackups.lastIndex) {
+                                            HorizontalDivider(color = ext.cardBorder)
+                                        }
+                                    }
                                 }
                             }
 
@@ -624,6 +672,63 @@ fun GlobalSettingsScreen(
             }
         )
     }
+}
+
+@Composable
+private fun BackupManagerRow(
+    info: InternalBackupInfo,
+    enabled: Boolean,
+    onRestore: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val whenText = remember(info.createdAtEpochMs) {
+        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+            .format(Date(info.createdAtEpochMs))
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(vertical = 8.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = backupReasonLabel(info.reason),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "$whenText · ${formatBackupSizeLabel(info.sizeBytes)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        TextButton(
+            onClick = onRestore,
+            enabled = enabled,
+            modifier = Modifier.testTag("restore_backup_${info.reason}_${info.createdAtEpochMs}")
+        ) {
+            Text("Restore")
+        }
+        IconButton(
+            onClick = onDelete,
+            enabled = enabled,
+            modifier = Modifier.testTag("delete_backup_${info.reason}_${info.createdAtEpochMs}")
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Delete,
+                contentDescription = "Delete backup"
+            )
+        }
+    }
+}
+
+private fun backupReasonLabel(reason: String): String = when (reason) {
+    "slot-save" -> "Save slot saved"
+    "pre-update" -> "Before app update"
+    "pre-restore" -> "Before restore"
+    "auto" -> "Automatic weekly"
+    "manual" -> "Manual backup"
+    "" -> "Backup"
+    else -> reason.replace('-', ' ').replaceFirstChar { it.uppercase() }
 }
 
 private fun formatBackupSizeLabel(bytes: Long): String = when {

@@ -207,6 +207,29 @@ class AiSocialMediaRepository(
     fun latestInternalBackup(): com.example.data.local.InternalBackupInfo? =
         backupManager.latestInternalBackup()
 
+    /** Every on-device backup, newest first (backup manager list). */
+    fun listInternalBackups(): List<com.example.data.local.InternalBackupInfo> =
+        backupManager.listInternalBackups()
+
+    /** Bumped whenever the on-device backup list changes. */
+    val internalBackupsRevision: Flow<Long> = backupManager.internalBackupsRevision
+
+    /** Deletes an on-device backup file created by [createInternalBackup]. */
+    fun deleteInternalBackup(file: File): Boolean = backupManager.deleteInternalBackup(file)
+
+    /**
+     * After every save-slot save, snapshot a full backup in the background.
+     * Fire-and-forget: the save itself has already committed, so a slow or
+     * failed backup must never block or fail the user's save — it is logged
+     * and the next save (or weekly/pre-update backup) covers it.
+     */
+    private fun backupAfterSlotSave() {
+        backgroundScope.launch {
+            runCatching { backupManager.createInternalBackup("slot-save") }
+                .onFailure { Log.w(TAG, "Automatic backup after slot save failed", it) }
+        }
+    }
+
     /** Manifest of a candidate backup file, for the confirm-before-restore UI. */
     fun inspectBackup(file: File): com.example.data.local.BackupManifest =
         backupManager.inspect(file)
@@ -471,6 +494,7 @@ class AiSocialMediaRepository(
         )
         dao.upsertSaveSlot(updated)
         preferences.setActiveSlotId(slotId)
+        backupAfterSlotSave()
         return updated
     }
 
@@ -551,6 +575,7 @@ class AiSocialMediaRepository(
         )
         dao.upsertSaveSlot(updated)
         preferences.setActiveSlotId(slotId)
+        backupAfterSlotSave()
         return updated
     }
 

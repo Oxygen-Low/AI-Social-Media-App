@@ -88,7 +88,10 @@ object DatabaseSnapshots {
     fun pruneBackups(dir: File, prefix: String, keep: Int) {
         val files = dir.listFiles()
             ?.filter { it.isFile && it.name.startsWith(prefix) }
-            ?.sortedByDescending { it.lastModified() }
+            // Timestamped names break lastModified ties deterministically.
+            ?.sortedWith(
+                compareByDescending<File> { it.lastModified() }.thenByDescending { it.name }
+            )
             ?: return
         files.drop(keep).forEach { stale ->
             runCatching { stale.delete() }

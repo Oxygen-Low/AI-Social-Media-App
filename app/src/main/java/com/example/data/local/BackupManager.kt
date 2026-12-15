@@ -3,6 +3,9 @@ package com.example.data.local
 import android.content.Context
 import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -13,8 +16,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private const val MAX_INTERNAL_BACKUPS = 5
+/** Newest backups kept per reason, so frequent slot-save backups can never
+ *  evict the rarer pre-update / pre-restore safety backups. */
+private const val MAX_INTERNAL_BACKUPS_PER_REASON = 5
 private const val AUTO_BACKUP_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
+
+private val BACKUP_FILE_NAME_REGEX = Regex("""^backup-(.+)-\d{8}-\d{6}(?:-\d{3})?\.zip$""")
+
+/** The reason encoded in a backup-<reason>-<timestamp>.zip file name
+ *  (both the millisecond and legacy second-resolution timestamp formats). */
+fun backupReasonFromFileName(name: String): String =
+    BACKUP_FILE_NAME_REGEX.matchEntire(name)?.groupValues?.get(1) ?: ""
 
 /**
  * User-data backups: exports the live workspace, every save slot, all
@@ -23,7 +35,8 @@ private const val AUTO_BACKUP_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
  * restores them back. Restores always take a fresh safety backup of the
  * current data first, so a restore can itself be undone by restoring that
  * backup. Automatic backups are also taken before an app update is handed
- * to the installer and weekly in the background (see AiSocialMediaViewModel).
+ * to the installer, after every save-slot save (see AiSocialMediaRepository),
+ * and weekly in the background (see AiSocialMediaViewModel).
  */
 class BackupManager(
     context: Context,
@@ -32,6 +45,16 @@ class BackupManager(
     private val preferences: PreferencesRepository
 ) {
     private val appContext: Context = context.applicationContext
+
+    private val _internalBackupsRevision = MutableStateFlow(0L)
+
+    /** Bumped whenever the on-device backup list changes (created/deleted),
+     *  so the UI can refresh without polling. */
+    val internalBackupsRevision: StateFlow<Long> = _internalBackupsRevision.asStateFlow()
+
+    private fun bumpBackupsRevision() {
+        _internalBackupsRevision.value += 1
+    }
 
     private suspend fun buildPayload(): BackupPayload {
         val theme = preferences.activeTheme.first()
@@ -65,35 +88,67 @@ class BackupManager(
 
     /**
      * Writes a backup into files/backups/backup-<reason>-<timestamp>.zip,
-     * prunes to the newest [MAX_INTERNAL_BACKUPS], and stamps the
+     * prunes that reason's backups to the newest
+     * [MAX_INTERNAL_BACKUPS_PER_REASON], and stamps the
      * last-internal-backup preference (used for the weekly schedule).
+     * The timestamp carries milliseconds so back-to-back slot saves never
+     * collide on a file name.
      */
     suspend fun createInternalBackup(reason: String): File = withContext(Dispatchers.IO) {
         val payload = buildPayload()
         val media = BackupArchive.referencedMediaFiles(payload)
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val safeReason = reason.replace(Regex("[^A-Za-z0-9-]"), "-")
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+        val safeReason = reason.replace(Regex("[^A-Za-z0-9-]"), "-").ifBlank { "manual" }
         val file = File(DatabaseSnapshots.backupDir(appContext), "backup-$safeReason-$stamp.zip")
         FileOutputStream(file).use { out ->
             BackupArchive.writeBackupZip(payload, media, out)
         }
-        DatabaseSnapshots.pruneBackups(file.parentFile!!, prefix = "backup-", keep = MAX_INTERNAL_BACKUPS)
+        DatabaseSnapshots.pruneBackups(
+            file.parentFile!!,
+            prefix = "backup-$safeReason-",
+            keep = MAX_INTERNAL_BACKUPS_PER_REASON
+        )
         preferences.setLastInternalBackupAt(System.currentTimeMillis())
+        bumpBackupsRevision()
         file
     }
 
-    /** Newest automatic backup in files/backups/, if any. */
-    fun latestInternalBackup(): InternalBackupInfo? {
+    /** Every on-device backup, newest first (the backup manager list). */
+    fun listInternalBackups(): List<InternalBackupInfo> {
         val dir = DatabaseSnapshots.backupDir(appContext)
-        val newest = dir.listFiles()
+        return dir.listFiles()
             ?.filter { it.isFile && it.name.startsWith("backup-") && it.name.endsWith(".zip") }
-            ?.maxByOrNull { it.lastModified() }
-            ?: return null
-        return InternalBackupInfo(
-            file = newest,
-            createdAtEpochMs = newest.lastModified(),
-            sizeBytes = newest.length()
-        )
+            ?.sortedWith(
+                compareByDescending<File> { it.lastModified() }.thenByDescending { it.name }
+            )
+            ?.map { file ->
+                InternalBackupInfo(
+                    file = file,
+                    createdAtEpochMs = file.lastModified(),
+                    sizeBytes = file.length(),
+                    reason = backupReasonFromFileName(file.name)
+                )
+            }
+            ?: emptyList()
+    }
+
+    /** Newest automatic backup in files/backups/, if any. */
+    fun latestInternalBackup(): InternalBackupInfo? = listInternalBackups().firstOrNull()
+
+    /**
+     * Deletes an on-device backup. Only files directly inside the backups
+     * directory matching backup-*.zip are accepted; anything else is
+     * refused so a bad caller can never delete unrelated files.
+     */
+    fun deleteInternalBackup(file: File): Boolean {
+        val dir = DatabaseSnapshots.backupDir(appContext)
+        if (file.canonicalFile.parent != dir.canonicalPath) return false
+        if (!file.name.startsWith("backup-") || !file.name.endsWith(".zip") || !file.isFile) {
+            return false
+        }
+        val deleted = file.delete()
+        if (deleted) bumpBackupsRevision()
+        return deleted
     }
 
     /** Weekly background safety backup (no-op if one was made recently). */

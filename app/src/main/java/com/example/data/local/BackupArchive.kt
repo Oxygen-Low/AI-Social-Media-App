@@ -70,11 +70,14 @@ data class LoadedBackup(
     val mediaFiles: Map<String, File>
 )
 
-/** An automatic on-device backup in files/backups/. */
+/** An automatic on-device backup in files/backups/. [reason] is the
+ *  triggering event encoded in the file name (e.g. "slot-save",
+ *  "pre-update", "pre-restore", "auto", "manual"); "" if unparseable. */
 data class InternalBackupInfo(
     val file: File,
     val createdAtEpochMs: Long,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val reason: String = ""
 )
 
 /** A backup the user picked (file or latest automatic) awaiting confirmation. */
