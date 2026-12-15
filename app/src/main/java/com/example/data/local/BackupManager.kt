@@ -1,0 +1,174 @@
+package com.example.data.local
+
+import android.content.Context
+import com.example.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.io.FilterOutputStream
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val MAX_INTERNAL_BACKUPS = 5
+private const val AUTO_BACKUP_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
+
+/**
+ * User-data backups: exports the live workspace, every save slot, all
+ * preferences and all referenced photos to a portable zip (see
+ * [BackupArchive]), keeps automatic safety copies in files/backups/, and
+ * restores them back. Restores always take a fresh safety backup of the
+ * current data first, so a restore can itself be undone by restoring that
+ * backup. Automatic backups are also taken before an app update is handed
+ * to the installer and weekly in the background (see AiSocialMediaViewModel).
+ */
+class BackupManager(
+    context: Context,
+    private val dao: AiSocialMediaDao,
+    private val mediaStore: LocalMediaStore,
+    private val preferences: PreferencesRepository
+) {
+    private val appContext: Context = context.applicationContext
+
+    private suspend fun buildPayload(): BackupPayload {
+        val theme = preferences.activeTheme.first()
+        val live = WorkspaceSnapshot(
+            userProfile = dao.getUserProfileOnce(),
+            characters = dao.getAllCharactersOnce(),
+            posts = dao.getAllPostsOnce(),
+            comments = dao.getAllCommentsOnce(),
+            messages = dao.getAllMessagesOnce(),
+            historyEntries = dao.getAllHistoryEntriesOnce(),
+            themeName = theme.name
+        )
+        return BackupPayload(
+            createdAtEpochMs = System.currentTimeMillis(),
+            appVersionName = BuildConfig.VERSION_NAME,
+            appVersionCode = BuildConfig.VERSION_CODE,
+            liveWorkspace = live,
+            saveSlots = dao.getAllSaveSlotsOnce(),
+            preferences = preferences.snapshotAll()
+        )
+    }
+
+    /** Writes a full backup zip to [output]; returns bytes written. */
+    suspend fun exportToStream(output: OutputStream): Long = withContext(Dispatchers.IO) {
+        val payload = buildPayload()
+        val media = BackupArchive.referencedMediaFiles(payload)
+        val counting = CountingOutputStream(output)
+        BackupArchive.writeBackupZip(payload, media, counting)
+        counting.bytesWritten
+    }
+
+    /**
+     * Writes a backup into files/backups/backup-<reason>-<timestamp>.zip,
+     * prunes to the newest [MAX_INTERNAL_BACKUPS], and stamps the
+     * last-internal-backup preference (used for the weekly schedule).
+     */
+    suspend fun createInternalBackup(reason: String): File = withContext(Dispatchers.IO) {
+        val payload = buildPayload()
+        val media = BackupArchive.referencedMediaFiles(payload)
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val safeReason = reason.replace(Regex("[^A-Za-z0-9-]"), "-")
+        val file = File(DatabaseSnapshots.backupDir(appContext), "backup-$safeReason-$stamp.zip")
+        FileOutputStream(file).use { out ->
+            BackupArchive.writeBackupZip(payload, media, out)
+        }
+        DatabaseSnapshots.pruneBackups(file.parentFile!!, prefix = "backup-", keep = MAX_INTERNAL_BACKUPS)
+        preferences.setLastInternalBackupAt(System.currentTimeMillis())
+        file
+    }
+
+    /** Newest automatic backup in files/backups/, if any. */
+    fun latestInternalBackup(): InternalBackupInfo? {
+        val dir = DatabaseSnapshots.backupDir(appContext)
+        val newest = dir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("backup-") && it.name.endsWith(".zip") }
+            ?.maxByOrNull { it.lastModified() }
+            ?: return null
+        return InternalBackupInfo(
+            file = newest,
+            createdAtEpochMs = newest.lastModified(),
+            sizeBytes = newest.length()
+        )
+    }
+
+    /** Weekly background safety backup (no-op if one was made recently). */
+    suspend fun maybeCreateScheduledBackup() {
+        val last = preferences.lastInternalBackupAt.first()
+        val now = System.currentTimeMillis()
+        if (last > 0L && now - last < AUTO_BACKUP_INTERVAL_MS) return
+        // Nothing worth protecting on a pristine install.
+        if (dao.getAllSaveSlotsOnce().isEmpty() && dao.getUserProfileOnce() == null) return
+        runCatching { createInternalBackup("auto") }
+    }
+
+    fun inspect(file: File): BackupManifest = BackupArchive.readManifest(file)
+
+    /**
+     * Replaces the live workspace, all save slots and all preferences with
+     * the contents of [zipFile], remapping photo paths to this install's
+     * media directory. A safety backup of the current data is written first;
+     * if that fails the restore aborts before anything is overwritten.
+     *
+     * @throws BackupException if the file is not a usable backup.
+     */
+    suspend fun restoreFromFile(zipFile: File) {
+        withContext(Dispatchers.IO) {
+            createInternalBackup("pre-restore")
+
+            val staging = File(appContext.cacheDir, "restore-staging-${System.currentTimeMillis()}")
+            try {
+                val loaded = BackupArchive.loadBackup(zipFile, staging)
+                val mediaDir = mediaStore.mediaDirectory()
+                mediaDir.mkdirs()
+                loaded.mediaFiles.forEach { (basename, extracted) ->
+                    extracted.copyTo(File(mediaDir, basename), overwrite = true)
+                }
+                val availableBasenames = loaded.mediaFiles.keys +
+                    (mediaDir.listFiles()?.map { it.name }?.toSet().orEmpty())
+                val remapped = BackupArchive.remapMediaPaths(
+                    payload = loaded.payload,
+                    targetMediaDir = mediaDir,
+                    availableBasenames = availableBasenames
+                )
+
+                dao.replaceWorkspace(remapped.liveWorkspace)
+                dao.replaceAllSaveSlots(remapped.saveSlots)
+                preferences.restoreAll(remapped.preferences)
+
+                // The restored active slot may not exist in the backup's
+                // slot table (older backup formats); fall back sensibly.
+                val restoredActive = preferences.activeSlotId.first()
+                if (restoredActive.isNullOrBlank() ||
+                    remapped.saveSlots.none { it.id == restoredActive }
+                ) {
+                    preferences.setActiveSlotId(
+                        remapped.saveSlots.firstOrNull { !it.isEmpty }?.id
+                            ?: remapped.saveSlots.firstOrNull()?.id
+                    )
+                }
+            } finally {
+                staging.deleteRecursively()
+            }
+        }
+    }
+
+    internal class CountingOutputStream(out: OutputStream) : FilterOutputStream(out) {
+        var bytesWritten: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            super.write(b)
+            bytesWritten++
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            super.write(b, off, len)
+            bytesWritten += len
+        }
+    }
+}

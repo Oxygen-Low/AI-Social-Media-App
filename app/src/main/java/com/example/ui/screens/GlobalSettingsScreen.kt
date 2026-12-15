@@ -23,18 +23,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.rounded.Check
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -49,7 +55,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.local.GlobalSettings
+import com.example.data.local.InternalBackupInfo
+import com.example.data.local.PendingBackupRestore
 import com.example.data.local.PhotoGenMode
+import java.text.DateFormat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.example.ui.theme.AppThemeOption
 import com.example.ui.theme.LocalAiSocialMediaColors
 import com.example.ui.theme.paletteFor
@@ -71,9 +83,29 @@ fun GlobalSettingsScreen(
     isCheckingForUpdate: Boolean = false,
     onBeaverNetApiKeyChange: (String) -> Unit = {},
     onHordeApiKeyChange: (String) -> Unit = {},
+    onExportBackupToUri: (Uri) -> Unit = {},
+    onImportBackupFileChosen: (Uri) -> Unit = {},
+    onRestoreLatestInternalBackup: () -> Unit = {},
+    onConfirmRestoreBackup: () -> Unit = {},
+    onCancelRestoreBackup: () -> Unit = {},
+    pendingBackupRestore: PendingBackupRestore? = null,
+    backupStatusLabel: String? = null,
+    isBackupBusy: Boolean = false,
+    internalBackupInfo: InternalBackupInfo? = null,
     modifier: Modifier = Modifier
 ) {
     val ext = LocalAiSocialMediaColors.current
+
+    val suggestedBackupName = remember {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        "ai-social-media-backup-$stamp.zip"
+    }
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri -> uri?.let(onExportBackupToUri) }
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let(onImportBackupFileChosen) }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -361,6 +393,116 @@ fun GlobalSettingsScreen(
                     }
                 }
 
+                // Backup & restore: portable zip exports + on-device safety backups
+                item(key = "backup_and_data") {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, ext.cardBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Text(
+                                text = "Backup & Data",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "App updates migrate your saves in place, and a safety " +
+                                    "backup is kept on this device before updates and restores. " +
+                                    "Export a file to keep a copy anywhere — it includes all " +
+                                    "save slots, settings, API keys and photos, so keep it private.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            if (internalBackupInfo != null) {
+                                val whenText = remember(internalBackupInfo.createdAtEpochMs) {
+                                    DateFormat.getDateTimeInstance(
+                                        DateFormat.MEDIUM, DateFormat.SHORT
+                                    ).format(Date(internalBackupInfo.createdAtEpochMs))
+                                }
+                                val sizeText = remember(internalBackupInfo.sizeBytes) {
+                                    formatBackupSizeLabel(internalBackupInfo.sizeBytes)
+                                }
+                                Text(
+                                    text = "Latest automatic backup: $whenText · $sizeText",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("backup_internal_info")
+                                )
+                            } else {
+                                Text(
+                                    text = "No automatic backup yet — one is made before app " +
+                                        "updates and restores, and weekly while you play.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("backup_internal_info")
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = { exportBackupLauncher.launch(suggestedBackupName) },
+                                    enabled = !isBackupBusy,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("export_backup_button")
+                                ) {
+                                    Text("Export backup file…")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        importBackupLauncher.launch(
+                                            arrayOf("application/zip", "application/octet-stream", "*/*")
+                                        )
+                                    },
+                                    enabled = !isBackupBusy,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("restore_backup_button")
+                                ) {
+                                    Text("Restore from file…")
+                                }
+                            }
+
+                            if (internalBackupInfo != null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                TextButton(
+                                    onClick = onRestoreLatestInternalBackup,
+                                    enabled = !isBackupBusy,
+                                    modifier = Modifier.testTag("restore_internal_backup_button")
+                                ) {
+                                    Text("Restore latest automatic backup")
+                                }
+                            }
+
+                            if (isBackupBusy) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Working — packing your saves and photos…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("backup_busy_label")
+                                )
+                            }
+
+                            if (!backupStatusLabel.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = backupStatusLabel,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("backup_status_label")
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Provider API keys (BeaverNet text = required, AI Horde images = optional)
                 item(key = "api_keys") {
                     var beaverKey by remember(settings.beaverNetApiKey) {
@@ -436,6 +578,58 @@ fun GlobalSettingsScreen(
             }
         }
     }
+
+    pendingBackupRestore?.let { pending ->
+        val manifest = pending.manifest
+        val whenText = remember(manifest.createdAtEpochMs) {
+            if (manifest.createdAtEpochMs > 0L) {
+                DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                    .format(Date(manifest.createdAtEpochMs))
+            } else {
+                "an earlier backup"
+            }
+        }
+        val versionText = manifest.appVersionName.takeIf { it.isNotBlank() }
+            ?.let { " (app version $it)" }.orEmpty()
+        AlertDialog(
+            onDismissRequest = onCancelRestoreBackup,
+            title = { Text("Restore this backup?") },
+            text = {
+                Text(
+                    "Made $whenText$versionText.\n\n" +
+                        "${manifest.saveSlotCount} save slots · ${manifest.characterCount} accounts · " +
+                        "${manifest.postCount} posts · ${manifest.messageCount} messages · " +
+                        "${manifest.mediaFileCount} photos.\n\n" +
+                        "This replaces your current saves, settings and photos. A safety backup " +
+                        "of your current data is taken first, so this can be undone."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = onConfirmRestoreBackup,
+                    enabled = !isBackupBusy,
+                    modifier = Modifier.testTag("confirm_restore_backup_button")
+                ) {
+                    Text("Restore backup")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onCancelRestoreBackup,
+                    enabled = !isBackupBusy,
+                    modifier = Modifier.testTag("cancel_restore_backup_button")
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+private fun formatBackupSizeLabel(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }
 
 @Composable

@@ -1,13 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+    Pre-API-31 Auto Backup rules (see data_extraction_rules.xml for API 31+).
+    Back up the Room database directory as a whole (main file + WAL/sidecars,
+    so no uncheckpointed frames are lost) and the app files directory
+    (DataStore preferences in datastore/, avatar/post photos in media/, and
+    the on-device backups in backups/). Cache — including downloaded update
+    APKs — is deliberately not backed up.
+
+    Restoring these files onto a newer build is safe: the restored database
+    is opened through the normal migration path (see DatabaseMigrations.kt),
+    and a pre-migration snapshot is taken first. Restoring onto an older
+    build refuses to open the newer database instead of wiping it.
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="database" path="." />
+    <include domain="file" path="." />
 </full-backup-content>

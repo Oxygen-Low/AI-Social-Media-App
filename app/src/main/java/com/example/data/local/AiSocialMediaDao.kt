@@ -151,6 +151,16 @@ interface AiSocialMediaDao {
     @Query("DELETE FROM save_slots WHERE id = :id")
     suspend fun deleteSaveSlotById(id: String)
 
+    @Query("DELETE FROM save_slots")
+    suspend fun clearAllSaveSlots()
+
+    /** Swaps the whole slot table atomically (used by backup restore). */
+    @Transaction
+    suspend fun replaceAllSaveSlots(slots: List<SaveSlotEntity>) {
+        clearAllSaveSlots()
+        if (slots.isNotEmpty()) upsertSaveSlots(slots)
+    }
+
     // History Entries (Events & User Post Impacts)
     @Query("SELECT * FROM history_entries ORDER BY createdAt DESC")
     fun observeAllHistoryEntries(): Flow<List<HistoryEntryEntity>>

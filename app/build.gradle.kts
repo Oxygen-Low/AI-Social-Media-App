@@ -84,6 +84,21 @@ android {
   }
 }
 
+// Robolectric extracts a large native runtime under java.io.tmpdir; keep
+// unit-test temp files inside the project build dir instead of the system
+// temp drive (which can be small/full on dev machines).
+tasks.withType<org.gradle.api.tasks.testing.Test> {
+  val robolectricTmpDir =
+    layout.buildDirectory.dir("robolectric-tmp").get().asFile.apply { mkdirs() }
+  systemProperty("java.io.tmpdir", robolectricTmpDir.absolutePath)
+}
+
+// Export Room schemas to app/schemas/ so database migrations can be written
+// and tested against exact previous schemas (see DatabaseMigrations.kt).
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
 // to match the convention used in Web projects.
 secrets {

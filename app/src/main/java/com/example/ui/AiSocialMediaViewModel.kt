@@ -8,7 +8,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.ai.SocialAiService
 import com.example.data.AiSocialMediaRepository
 import com.example.data.local.AiCharacterEntity
+import com.example.data.local.BackupException
+import com.example.data.local.BackupManager
 import com.example.data.local.DirectMessageEntity
+import com.example.data.local.InternalBackupInfo
+import com.example.data.local.PendingBackupRestore
 import com.example.data.local.HistoryEntryDisplay
 import com.example.data.local.HistoryEntryEntity
 import com.example.data.local.HistoryJsonCodec
@@ -26,6 +30,7 @@ import com.example.update.AppUpdateRepository
 import com.example.update.AvailableUpdate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private const val TAG = "AiSocialMediaViewModel"
@@ -132,11 +138,18 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         hordeApiKeyProvider = { prefs.hordeApiKey.first() },
         keyIssuePauseHandler = { message -> awaitBeaverKeyIssueResolution(message) }
     )
+    private val backupManager = BackupManager(
+        context = application,
+        dao = database.aiSocialMediaDao(),
+        mediaStore = mediaStore,
+        preferences = prefs
+    )
     private val repository = AiSocialMediaRepository(
         dao = database.aiSocialMediaDao(),
         mediaStore = mediaStore,
         preferences = prefs,
-        aiService = aiService
+        aiService = aiService,
+        backupManager = backupManager
     )
 
     val globalSettings: StateFlow<com.example.data.local.GlobalSettings> = repository.globalSettings.stateIn(
@@ -369,6 +382,10 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     init {
         viewModelScope.launch {
             repository.ensureSeeded()
+            refreshInternalBackupInfo()
+            // Weekly on-device safety backup (no-op when one is recent).
+            repository.maybeCreateScheduledBackup()
+            refreshInternalBackupInfo()
         }
     }
 
@@ -664,14 +681,187 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
      * Hands the downloaded APK to the system installer. If Android sends the
      * user to the "install unknown apps" setting instead, the state stays
      * ReadyToInstall so they can tap Install again on return.
+     *
+     * A full internal backup is written first, so the pre-update state can
+     * be restored even if the new build's database migration were to fail.
+     * A backup failure never blocks the update: migrations are the primary
+     * protection, the backup is the safety net.
      */
     fun installDownloadedAppUpdate() {
         val file = downloadedUpdateFile ?: return
-        val launched = AppUpdateRepository.openInstaller(getApplication(), file)
-        if (launched) {
-            _appUpdateState.value = AppUpdateState.Idle
+        if (_isBackupBusy.value) return
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            try {
+                runCatching { repository.createInternalBackup("pre-update") }
+                    .onFailure { Log.w(TAG, "Pre-update backup failed; installing anyway", it) }
+                refreshInternalBackupInfo()
+                val launched = AppUpdateRepository.openInstaller(getApplication(), file)
+                if (launched) {
+                    _appUpdateState.value = AppUpdateState.Idle
+                }
+            } finally {
+                _isBackupBusy.value = false
+            }
         }
     }
+
+    // --- Backup & restore -----------------------------------------------------
+
+    private val _backupStatusMessage = MutableStateFlow<String?>(null)
+    val backupStatusMessage = _backupStatusMessage.asStateFlow()
+
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy = _isBackupBusy.asStateFlow()
+
+    private val _pendingBackupRestore = MutableStateFlow<PendingBackupRestore?>(null)
+    val pendingBackupRestore = _pendingBackupRestore.asStateFlow()
+
+    private val _internalBackupInfo = MutableStateFlow<InternalBackupInfo?>(null)
+    val internalBackupInfo = _internalBackupInfo.asStateFlow()
+
+    private fun refreshInternalBackupInfo() {
+        _internalBackupInfo.value = repository.latestInternalBackup()
+    }
+
+    fun clearBackupStatus() {
+        _backupStatusMessage.value = null
+    }
+
+    /** Writes a full backup zip to the user-chosen [uri] (Settings → Export). */
+    fun exportBackupToUri(uri: Uri) {
+        if (_isBackupBusy.value) return
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            _backupStatusMessage.value = null
+            try {
+                val app: Application = getApplication()
+                val bytes = withContext(Dispatchers.IO) {
+                    val stream = app.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Couldn't open the chosen file for writing.")
+                    stream.use { repository.exportBackupTo(it) }
+                }
+                _backupStatusMessage.value =
+                    "Backup saved (${formatBackupSize(bytes)}). It includes your saves, " +
+                        "settings, API keys and photos — keep the file somewhere private."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Backup export failed", e)
+                _backupStatusMessage.value =
+                    e.localizedMessage ?: "Backup failed. Please try again."
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Copies a user-picked backup file into cache and inspects it; the
+     * restore itself only happens after explicit confirmation
+     * ([confirmPendingBackupRestore]).
+     */
+    fun importBackupFromUri(uri: Uri) {
+        if (_isBackupBusy.value) return
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            _backupStatusMessage.value = null
+            try {
+                val app: Application = getApplication()
+                val staged = withContext(Dispatchers.IO) {
+                    val file = File(app.cacheDir, "pending-restore-import.zip")
+                    if (file.exists()) file.delete()
+                    val input = app.contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Couldn't open the chosen file.")
+                    input.use { stream -> file.outputStream().use { stream.copyTo(it) } }
+                    file
+                }
+                val manifest = withContext(Dispatchers.IO) { repository.inspectBackup(staged) }
+                _pendingBackupRestore.value = PendingBackupRestore(
+                    manifest = manifest,
+                    sourceFile = staged,
+                    fromInternalBackup = false
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: BackupException) {
+                _backupStatusMessage.value = e.message
+            } catch (e: Exception) {
+                Log.e(TAG, "Backup import failed", e)
+                _backupStatusMessage.value =
+                    "That file couldn't be read as a backup. Pick an AI Social Media backup zip."
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    /** Offers the newest automatic on-device backup for restoration. */
+    fun offerLatestInternalBackupForRestore() {
+        if (_isBackupBusy.value) return
+        val info = _internalBackupInfo.value ?: repository.latestInternalBackup() ?: return
+        _backupStatusMessage.value = null
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            try {
+                val manifest = withContext(Dispatchers.IO) { repository.inspectBackup(info.file) }
+                _pendingBackupRestore.value = PendingBackupRestore(
+                    manifest = manifest,
+                    sourceFile = info.file,
+                    fromInternalBackup = true
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Couldn't read automatic backup", e)
+                _backupStatusMessage.value = "The automatic backup couldn't be read."
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    fun confirmPendingBackupRestore() {
+        val pending = _pendingBackupRestore.value ?: return
+        if (_isBackupBusy.value) return
+        viewModelScope.launch {
+            _isBackupBusy.value = true
+            _backupStatusMessage.value = null
+            try {
+                repository.restoreBackupFrom(pending.sourceFile)
+                if (!pending.fromInternalBackup) pending.sourceFile.delete()
+                _pendingBackupRestore.value = null
+                refreshInternalBackupInfo()
+                _backupStatusMessage.value =
+                    "Restored. A safety backup of your previous data is kept on this device."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: BackupException) {
+                _backupStatusMessage.value = e.message
+            } catch (e: Exception) {
+                Log.e(TAG, "Backup restore failed", e)
+                _backupStatusMessage.value =
+                    e.localizedMessage ?: "Restore failed. Your current data was left untouched."
+            } finally {
+                _isBackupBusy.value = false
+            }
+        }
+    }
+
+    fun cancelPendingBackupRestore() {
+        val pending = _pendingBackupRestore.value ?: return
+        if (!pending.fromInternalBackup) pending.sourceFile.delete()
+        _pendingBackupRestore.value = null
+    }
+
+    private fun formatBackupSize(bytes: Long): String = when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> formatOneDecimal(bytes / 1024.0) + " KB"
+        else -> formatOneDecimal(bytes / (1024.0 * 1024.0)) + " MB"
+    }
+
+    private fun formatOneDecimal(value: Double): String =
+        String.format(java.util.Locale.US, "%.1f", value)
 
     fun dismissOnboarding() {
         viewModelScope.launch {

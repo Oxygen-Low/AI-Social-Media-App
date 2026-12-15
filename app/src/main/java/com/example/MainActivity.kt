@@ -172,6 +172,10 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
     val proactiveDmLoading by viewModel.proactiveDmLoading.collectAsStateWithLifecycle()
     val proactiveDmError by viewModel.proactiveDmError.collectAsStateWithLifecycle()
     val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
+    val backupStatusMessage by viewModel.backupStatusMessage.collectAsStateWithLifecycle()
+    val isBackupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
+    val pendingBackupRestore by viewModel.pendingBackupRestore.collectAsStateWithLifecycle()
+    val internalBackupInfo by viewModel.internalBackupInfo.collectAsStateWithLifecycle()
     val generationProgress by viewModel.generationProgress.collectAsStateWithLifecycle()
     val imageQueuePositions by viewModel.imageQueuePositions.collectAsStateWithLifecycle()
     val beaverKeyIssueMessage by viewModel.beaverKeyIssueMessage.collectAsStateWithLifecycle()
@@ -508,7 +512,18 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             onToggleAutoCheckForUpdates = { viewModel.setAutoCheckForUpdates(it) },
                             onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
                             updateStatusLabel = updateStatusLabel,
-                            isCheckingForUpdate = appUpdateState is AppUpdateState.Checking
+                            isCheckingForUpdate = appUpdateState is AppUpdateState.Checking,
+                            onExportBackupToUri = { viewModel.exportBackupToUri(it) },
+                            onImportBackupFileChosen = { viewModel.importBackupFromUri(it) },
+                            onRestoreLatestInternalBackup = {
+                                viewModel.offerLatestInternalBackupForRestore()
+                            },
+                            onConfirmRestoreBackup = { viewModel.confirmPendingBackupRestore() },
+                            onCancelRestoreBackup = { viewModel.cancelPendingBackupRestore() },
+                            pendingBackupRestore = pendingBackupRestore,
+                            backupStatusLabel = backupStatusMessage,
+                            isBackupBusy = isBackupBusy,
+                            internalBackupInfo = internalBackupInfo
                         )
                     }
 

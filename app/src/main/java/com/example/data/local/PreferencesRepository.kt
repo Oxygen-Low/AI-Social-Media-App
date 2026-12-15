@@ -4,12 +4,16 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ui.theme.AppThemeOption
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.File
 
@@ -70,6 +74,7 @@ class PreferencesRepository(private val context: Context) {
         val DISMISSED_UPDATE_VERSION_CODE = intPreferencesKey("dismissed_update_version_code")
         val BEAVERNET_API_KEY = stringPreferencesKey("beavernet_api_key")
         val HORDE_API_KEY = stringPreferencesKey("horde_api_key")
+        val LAST_INTERNAL_BACKUP_AT = longPreferencesKey("last_internal_backup_at")
     }
 
     val globalSettings: Flow<GlobalSettings> = context.aiSocialMediaDataStore.data.map { prefs ->
@@ -185,6 +190,49 @@ class PreferencesRepository(private val context: Context) {
         context.aiSocialMediaDataStore.edit { prefs ->
             if (slotId == null) prefs.remove(Keys.ACTIVE_SLOT_ID)
             else prefs[Keys.ACTIVE_SLOT_ID] = slotId
+        }
+    }
+
+    /** When the last on-device safety backup was made (0 = never). */
+    val lastInternalBackupAt: Flow<Long> = context.aiSocialMediaDataStore.data.map { prefs ->
+        prefs[Keys.LAST_INTERNAL_BACKUP_AT] ?: 0L
+    }
+
+    suspend fun setLastInternalBackupAt(epochMs: Long) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.LAST_INTERNAL_BACKUP_AT] = epochMs
+        }
+    }
+
+    /** Every stored preference as typed values, for inclusion in a backup
+     *  archive (theme, settings, API keys, active slot, onboarding state). */
+    suspend fun snapshotAll(): Map<String, BackupPreferenceValue> =
+        context.aiSocialMediaDataStore.data.first().asMap().mapNotNull { (key, value) ->
+            BackupPreferenceValue.fromAny(value)?.let { key.name to it }
+        }.toMap()
+
+    /** Replaces all preferences with [values] (backup restore). Keys absent
+     *  from the backup are cleared, so restored settings match the backup
+     *  exactly and fall back to defaults where the backup predates a key. */
+    suspend fun restoreAll(values: Map<String, BackupPreferenceValue>) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs.clear()
+            values.forEach { (name, value) ->
+                when (value) {
+                    is BackupPreferenceValue.Str ->
+                        prefs[stringPreferencesKey(name)] = value.value
+                    is BackupPreferenceValue.Bool ->
+                        prefs[booleanPreferencesKey(name)] = value.value
+                    is BackupPreferenceValue.IntVal ->
+                        prefs[intPreferencesKey(name)] = value.value
+                    is BackupPreferenceValue.LongVal ->
+                        prefs[longPreferencesKey(name)] = value.value
+                    is BackupPreferenceValue.FloatVal ->
+                        prefs[floatPreferencesKey(name)] = value.value
+                    is BackupPreferenceValue.StringSetVal ->
+                        prefs[stringSetPreferencesKey(name)] = value.value
+                }
+            }
         }
     }
 }

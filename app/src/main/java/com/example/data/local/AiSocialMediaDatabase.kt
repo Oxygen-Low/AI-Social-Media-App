@@ -18,14 +18,17 @@ import java.io.File
         SaveSlotEntity::class,
         HistoryEntryEntity::class
     ],
-    version = 8,
-    exportSchema = false
+    version = CURRENT_DB_VERSION,
+    // Schemas are exported to app/schemas/ at build time (room.schemaLocation
+    // in app/build.gradle.kts) so every future migration can be written and
+    // tested against the exact previous schema. Commit the generated JSON.
+    exportSchema = true
 )
 abstract class AiSocialMediaDatabase : RoomDatabase() {
     abstract fun aiSocialMediaDao(): AiSocialMediaDao
 
     companion object {
-        private const val DB_NAME = "ai_social_media_offline.db"
+        private const val DB_NAME = DATABASE_FILE_NAME
         private const val LEGACY_DB_NAME = "persona_offline.db"
 
         @Volatile
@@ -39,12 +42,20 @@ abstract class AiSocialMediaDatabase : RoomDatabase() {
 
         private fun buildDatabase(context: Context): AiSocialMediaDatabase {
             migrateLegacyDatabaseFile(context)
+            // Snapshot the raw file before Room runs any migration, so a bad
+            // upgrade can never be unrecoverable. No-op when the on-disk
+            // version already matches this build (the common case).
+            DatabaseSnapshots.snapshotBeforeMigration(context)
             return Room.databaseBuilder(
                 context,
                 AiSocialMediaDatabase::class.java,
                 DB_NAME
             )
-                .fallbackToDestructiveMigration(dropAllTables = true)
+                // Explicit migrations only — deliberately NO destructive
+                // fallback. An unhandled version hop (including downgrades)
+                // throws with the data file untouched instead of wiping the
+                // user's saves. See DatabaseMigrations.kt / DATA_SAFETY.md.
+                .addMigrations(*ALL_MIGRATIONS)
                 .build()
         }
 

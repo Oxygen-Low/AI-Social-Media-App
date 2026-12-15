@@ -17,6 +17,9 @@ class LocalMediaStore(private val context: Context) {
             if (!exists()) mkdirs()
         }
 
+    /** The directory every stored image lives in (used by backup/restore). */
+    fun mediaDirectory(): File = mediaDir
+
     suspend fun saveBitmap(bitmap: Bitmap, prefix: String = "img"): String = withContext(Dispatchers.IO) {
         val fileName = "${prefix}_${UUID.randomUUID()}.jpg"
         val file = File(mediaDir, fileName)

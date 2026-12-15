@@ -44,6 +44,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.io.File
+import java.io.OutputStream
 import java.util.UUID
 import kotlin.random.Random
 
@@ -84,7 +86,8 @@ class AiSocialMediaRepository(
     private val dao: AiSocialMediaDao,
     private val mediaStore: LocalMediaStore,
     private val preferences: PreferencesRepository,
-    private val aiService: SocialAiService
+    private val aiService: SocialAiService,
+    private val backupManager: com.example.data.local.BackupManager
 ) {
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -190,6 +193,29 @@ class AiSocialMediaRepository(
     suspend fun ensureSeeded() {
         SeedInitializer.ensureSeeded(dao, mediaStore, preferences)
     }
+
+    // --- Backup & Restore (see BackupManager / BackupArchive) ---------------
+
+    /** Writes a full backup zip (workspace, save slots, settings, photos). */
+    suspend fun exportBackupTo(output: OutputStream): Long =
+        backupManager.exportToStream(output)
+
+    /** Safety backup in files/backups/ (before updates and restores). */
+    suspend fun createInternalBackup(reason: String): File =
+        backupManager.createInternalBackup(reason)
+
+    fun latestInternalBackup(): com.example.data.local.InternalBackupInfo? =
+        backupManager.latestInternalBackup()
+
+    /** Manifest of a candidate backup file, for the confirm-before-restore UI. */
+    fun inspectBackup(file: File): com.example.data.local.BackupManifest =
+        backupManager.inspect(file)
+
+    /** Restores a backup, taking a safety backup of current data first. */
+    suspend fun restoreBackupFrom(file: File) = backupManager.restoreFromFile(file)
+
+    /** Weekly background safety backup when none is recent. */
+    suspend fun maybeCreateScheduledBackup() = backupManager.maybeCreateScheduledBackup()
 
     suspend fun setTheme(theme: AppThemeOption) {
         preferences.setTheme(theme)
