@@ -465,9 +465,12 @@ class AiSocialMediaRepository(
         val post = dao.getPostOnce(postId)
         val path = post?.imagePath
         if (!path.isNullOrBlank()) {
-            val stillReferencedInSlots = dao.getAllSaveSlotsOnce().any { slot ->
-                !slot.isEmpty && slot.snapshotJson.contains(path)
-            }
+            val slotSnapshots = dao.getAllSaveSlotsOnce()
+                .filter { !it.isEmpty }
+                .map { it.snapshotJson }
+            val stillReferencedInSlots =
+                path in mediaPathsInSnapshots(slotSnapshots) ||
+                    slotSnapshots.any { snapshotJsonReferencesPath(it, path) }
             if (!stillReferencedInSlots) {
                 mediaStore.deleteFile(path)
             }
@@ -826,13 +829,16 @@ class AiSocialMediaRepository(
                 keptCharacters.forEach { it.avatarPath?.let { path -> add(path) } }
             }
             val slotSnapshots = dao.getAllSaveSlotsOnce().map { it.snapshotJson }
+            val slotReferencedPaths = mediaPathsInSnapshots(slotSnapshots)
             mediaCandidates.forEach { path ->
                 if (path in keptMediaPaths) return@forEach
-                // Slot snapshots are JSON, so a path appears there in its
-                // escaped form (e.g. Windows backslashes doubled) as well
-                // as raw; either match means another timeline still uses it.
-                val escapedPath = path.replace("\\", "\\\\").replace("\"", "\\\"")
-                if (slotSnapshots.any { it.contains(path) || it.contains(escapedPath) }) {
+                // Another timeline still uses it if a slot snapshot decodes
+                // to a workspace referencing the path, or the raw snapshot
+                // JSON mentions it in any JSON-escaped form (see
+                // snapshotJsonReferencesPath).
+                if (path in slotReferencedPaths ||
+                    slotSnapshots.any { snapshotJsonReferencesPath(it, path) }
+                ) {
                     return@forEach
                 }
                 mediaStore.deleteFile(path)
@@ -843,6 +849,44 @@ class AiSocialMediaRepository(
                 removedCharacterCount = removedCharacters.size
             )
         }
+    }
+
+    /**
+     * Every media path referenced by the given save-slot snapshot JSONs,
+     * decoded structurally (snapshots that fail to decode contribute
+     * nothing; callers keep the raw-text check below as a fallback).
+     */
+    private fun mediaPathsInSnapshots(snapshotJsons: List<String>): Set<String> {
+        val paths = mutableSetOf<String>()
+        snapshotJsons.forEach { json ->
+            runCatching { SlotSnapshotCodec.decode(json) }.getOrNull()?.let { snap ->
+                snap.userProfile?.avatarPath?.let { paths += it }
+                snap.characters.forEach { it.avatarPath?.let { path -> paths += path } }
+                snap.posts.forEach { it.imagePath?.let { path -> paths += path } }
+                snap.comments.forEach { it.authorAvatarPath?.let { path -> paths += path } }
+            }
+        }
+        return paths
+    }
+
+    /**
+     * Whether raw snapshot JSON mentions [path] in any form it can be
+     * stored in. Android's org.json escapes `/`, `\` and `"` in strings
+     * (so an Android path appears as `\/…`), while other encoders only
+     * escape `\`/`"` — checking only the raw and backslash-escaped forms
+     * misses the slash-escaped form and would delete media another save
+     * slot still references (caught by ResetCurrentTimelineTest on Linux).
+     */
+    private fun snapshotJsonReferencesPath(snapshotJson: String, path: String): Boolean {
+        if (path.isEmpty()) return false
+        val backslashEscaped = path.replace("\\", "\\\\").replace("\"", "\\\"")
+        val variants = listOf(
+            path,
+            backslashEscaped,
+            path.replace("/", "\\/"),
+            backslashEscaped.replace("/", "\\/")
+        )
+        return variants.any { snapshotJson.contains(it) }
     }
 
     // --- AI Feed, Auto-Generated Accounts & Interaction Operations ---
