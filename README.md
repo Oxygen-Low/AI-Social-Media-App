@@ -11,6 +11,15 @@ Installs from there check GitHub Releases on launch and offer a one-tap
 in-place update when a newer signed build is published
 (Global Settings → App Updates; see [RELEASING.md](RELEASING.md)).
 
+## Your data survives updates
+
+Updates migrate the local database in place — never wipe it — and take
+automatic on-device backups before installs, restores and migrations.
+You can also export/import a full backup file (all save slots, settings,
+API keys and photos) from Global Settings → Backup & Data. Details,
+including the developer checklist for schema changes, are in
+[DATA_SAFETY.md](DATA_SAFETY.md).
+
 ## Building locally
 
 Requires JDK 21 and the Android SDK (platform `android-36.1`,
