@@ -152,7 +152,7 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
             return if (onlyCharacterId == null) {
                 "(No user-created relationships yet.)"
             } else {
-                "(No tracked relationship yet — treat the player warmly but neutrally.)"
+                "(No tracked relationship yet. Treat the player warmly but neutrally.)"
             }
         }
 
@@ -160,10 +160,10 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
         val lines = mutableListOf<String>()
         relationships.forEach { c ->
             val signed = if (c.relationshipScore > 0) "+${c.relationshipScore}" else "${c.relationshipScore}"
-            val base = "- ${c.name} (@${c.username}) | $signed/100 · \"${c.relationshipTitle}\""
+            val base = "- ${c.name} (@${c.username}) | $signed/100 · \"${softenDashes(c.relationshipTitle)}\""
             val shifts = thoughtsByCharacter[c.id].orEmpty().takeLast(6).joinToString(" | ") { (entry, thought) ->
                 val delta = if (thought.scoreDelta > 0) "+${thought.scoreDelta}" else "${thought.scoreDelta}"
-                val title = thought.newRelationshipTitle.ifBlank { "shift" }
+                val title = softenDashes(thought.newRelationshipTitle.ifBlank { "shift" })
                 val note = oneLine(thought.thought).take(100)
                 "$delta \"$title\" after ${oneLine(entry.title).take(42)}: \"$note\""
             }
@@ -252,7 +252,7 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
     ): String {
         val all = messagesByCharacter[character.id].orEmpty()
         if (all.isEmpty()) {
-            return "(No older private messages yet — this is early in the relationship.)"
+            return "(No older private messages yet. This is early in the relationship.)"
         }
         val older = if (excludeRecent > 0) all.dropLast(excludeRecent) else all
         if (older.isEmpty()) {
@@ -272,7 +272,7 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
         } else {
             "${character.relationshipScore}"
         }
-        return " [$signed/100 \"${character.relationshipTitle}\"]"
+        return " [$signed/100 \"${softenDashes(character.relationshipTitle)}\"]"
     }
 
     private fun decodedThoughtsByCharacter(): Map<String, List<Pair<HistoryEntryEntity, AccountThought>>> {
@@ -346,7 +346,11 @@ class AiMemory(private val snapshot: AiMemorySnapshot) {
         return trimTo(headText + markerText + tail.joinToString("\n"), maxChars)
     }
 
-    private fun oneLine(text: String): String = text.replace(Regex("\\s+"), " ").trim()
+    // Single funnel for stored prose entering a prompt. Softening here
+    // changes only what the model is shown, never the stored/displayed
+    // text, and stops legacy dashes from re-seeding new generations.
+    private fun oneLine(text: String): String =
+        softenDashes(text.replace(Regex("\\s+"), " ").trim())
 
     private fun ageLabel(thenMs: Long): String {
         val diff = (nowMs - thenMs).coerceAtLeast(0L)

@@ -327,22 +327,22 @@ private fun truncateAtWordBoundary(text: String, maxChars: Int): String {
  * neighbors stop sounding interchangeable.
  */
 private val DISTINCT_VOICE_STYLES = listOf(
-    "clipped and casual — short fragments, lowercase starts, punctuation often left off",
-    "dry and deadpan — one-liners, almost no exclamation marks or emoji",
-    "warm and effusive — genuine compliments, one or two emoji, asks a friendly question",
-    "formal and precise — complete sentences, no slang, polite and a little old-fashioned",
-    "chaotic and playful — run-on lowercase, exaggerated reactions, absurd comparisons",
-    "loud and hyped — ALL-CAPS bursts, short punchy sentences, high energy",
-    "nerdy and exact — names the specific detail, number, or technique involved",
-    "skeptical and probing — polite pushback, pointed questions, dry wit",
-    "soft-spoken and supportive — gentle reassurance, focuses on how people feel",
-    "local and slangy — universe-specific in-jokes and shorthand",
-    "self-deprecating — turns the topic into a personal mishap or confession",
-    "newsy and analytical — detached observation, context, cause and effect",
-    "poetic and sensory — image-heavy, rhythm-focused, notices small details",
-    "blunt and practical — gives advice or a verdict in as few words as possible",
-    "over-enthusiastic fan — repeated letters, keysmash-adjacent excitement, exclamation marks",
-    "polite but confused — asks for clarification in a measured way"
+    "clipped and casual: short fragments, lowercase starts, punctuation often left off",
+    "dry and deadpan: one-liners, almost no exclamation marks or emoji",
+    "warm and effusive: genuine compliments, one or two emoji, asks a friendly question",
+    "formal and precise: complete sentences, no slang, polite and a little old-fashioned",
+    "chaotic and playful: run-on lowercase, exaggerated reactions, absurd comparisons",
+    "loud and hyped: ALL-CAPS bursts, short punchy sentences, high energy",
+    "nerdy and exact: names the specific detail, number, or technique involved",
+    "skeptical and probing: polite pushback, pointed questions, dry wit",
+    "soft-spoken and supportive: gentle reassurance, focuses on how people feel",
+    "local and slangy: universe-specific in-jokes and shorthand",
+    "self-deprecating: turns the topic into a personal mishap or confession",
+    "newsy and analytical: detached observation, context, cause and effect",
+    "poetic and sensory: image-heavy, rhythm-focused, notices small details",
+    "blunt and practical: gives advice or a verdict in as few words as possible",
+    "over-enthusiastic fan: repeated letters, keysmash-adjacent excitement, exclamation marks",
+    "polite but confused: asks for clarification in a measured way"
 )
 
 private val GENERIC_VOICE_MARKERS = listOf(
@@ -394,7 +394,7 @@ internal fun derivedVoiceStyle(seed: String): String {
 }
 
 internal fun distinctiveFallbackVoice(seed: String): String =
-    "Specific local voice — ${derivedVoiceStyle(seed)}."
+    "Specific local voice: ${derivedVoiceStyle(seed)}."
 
 /** Lowercased word tokens used only to spot format echo between comments. */
 internal fun commentComparisonWords(text: String): List<String> =
@@ -483,7 +483,7 @@ internal fun commentDiversityBlock(commentCount: Int, hasExisting: Boolean = fal
         .mapIndexed { index, structure -> "  ${index + 1}. $structure" }
         .joinToString("\n")
     val echoRule = if (hasExisting) {
-        "The comments already on this thread show the current rhythm — deliberately break it. Do not reuse their openers, emoji, capitalization, sentence length, or punctuation."
+        "The comments already on this thread show the current rhythm: deliberately break it. Do not reuse their openers, emoji, capitalization, sentence length, or punctuation."
     } else {
         "No two comments may share the same template (two \"This is X!\" reactions, two \"The X is Y\" observations, two identical emoji endings, etc.)."
     }
@@ -496,7 +496,7 @@ internal fun commentDiversityBlock(commentCount: Int, hasExisting: Boolean = fal
     // interpolation inside trimIndent() defeats the common-indent trim and
     // leaves the first numbered line indented while the rest are not.
     return buildString {
-        appendLine("COMMENT DIVERSITY (CRITICAL — accounts must not all sound like one predictable AI):")
+        appendLine("COMMENT DIVERSITY (CRITICAL: accounts must not all sound like one predictable AI):")
         appendLine("- Each account comments in its own established voice. Never borrow another account's words, cadence, slang, punctuation, or emoji habits.")
         appendLine("- Assign one of these structures to each comment; use each at most once and vary them:")
         appendLine(structures)
@@ -539,8 +539,9 @@ class SocialAiService(
         system = "You are a structured-data generator for a social-media simulation app. " +
             "Respond with ONLY a single valid JSON object matching this shape: $jsonHint " +
             "Do not add markdown fences, explanations, or fields outside the shape " +
-            "(except explicitly optional ones described in the request).",
-        userPrompt = prompt,
+            "(except explicitly optional ones described in the request). " +
+            PROSE_STYLE_RULE,
+        userPrompt = "$prompt\n\n$PROSE_STYLE_RULE",
         imageBitmap = imageBitmap,
         maxTokens = maxTokens
     )
@@ -552,15 +553,15 @@ class SocialAiService(
 
     private fun parseAutoAccount(obj: JSONObject?): AutoAccountSpec? {
         if (obj == null) return null
-        val name = obj.optString("name", "").trim()
+        val name = softenDashes(obj.optString("name", "").trim())
         if (name.isBlank() || name == "null") return null
         val username = obj.optString("username", "").trim()
             .removePrefix("@")
             .lowercase()
             .replace(Regex("[^a-z0-9._]"), "")
             .ifBlank { name.lowercase().replace(Regex("[^a-z0-9]"), "").take(16).ifBlank { "member" } }
-        val bio = obj.optString("bio", "").trim().takeIf { it != "null" }.orEmpty()
-        val rawPersonality = obj.optString("personalityPrompt", "").trim()
+        val bio = softenDashes(obj.optString("bio", "").trim().takeIf { it != "null" }.orEmpty())
+        val rawPersonality = softenDashes(obj.optString("personalityPrompt", "").trim())
             .takeIf { it.isNotBlank() && it != "null" }
             .orEmpty()
         // A generic voice is what makes a whole crowd of accounts sound like one
@@ -596,9 +597,12 @@ class SocialAiService(
         val base = c.personalityPrompt.trim()
             .ifBlank { "Authentic local voice in this universe." }
         // Never rewrite a user-authored personality; only fill in vague
-        // model-generated ones.
-        if (c.isUserCreated || !isGenericVoice(base)) return base
-        return "$base Natural speech style: ${derivedVoiceStyle(c.id + c.username)}."
+        // model-generated ones. The stored value is untouched either way:
+        // softening only affects this prompt-side copy, so legacy accounts
+        // (created before generated prose was de-dashed) stop re-teaching
+        // the em dash habit.
+        if (c.isUserCreated || !isGenericVoice(base)) return softenDashes(base)
+        return softenDashes("$base Natural speech style: ${derivedVoiceStyle(c.id + c.username)}.")
     }
 
     private fun commentVarietyDirective(commentCount: Int, hasExisting: Boolean = false): String =
@@ -610,7 +614,7 @@ class SocialAiService(
         item: JSONObject,
         validIds: Set<String>
     ): GeneratedCommentDraft? {
-        val text = limitSentences(
+        val text = generatedProse(
             item.optString("textContent", ""),
             MAX_COMMENT_SENTENCES,
             MAX_COMMENT_CHARS
@@ -634,7 +638,7 @@ class SocialAiService(
     private fun relationshipDescriptor(c: AiCharacterEntity): String {
         if (!c.isUserCreated) return ""
         val signed = if (c.relationshipScore > 0) "+${c.relationshipScore}" else "${c.relationshipScore}"
-        return ", relationshipWithUser=\"${c.relationshipTitle}\" (score=$signed/100)"
+        return ", relationshipWithUser=\"${softenDashes(c.relationshipTitle)}\" (score=$signed/100)"
     }
 
     private fun loreDescriptor(lore: String): String {
@@ -685,7 +689,7 @@ class SocialAiService(
                     appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"")
                 }
             } else {
-                appendLine("NEWS ACCOUNTS: (None yet — create a realistic news outlet with newAccount + isNewsOutlet=true!)")
+                appendLine("NEWS ACCOUNTS: (None yet. Create a realistic news outlet with newAccount + isNewsOutlet=true!)")
             }
             if (autoRegulars.isNotEmpty()) {
                 appendLine("RECURRING COMMUNITY ACCOUNTS (auto-generated locals; aim for 2 to 5 comments on their posts):")
@@ -705,26 +709,26 @@ class SocialAiService(
             EXISTING ACCOUNTS:
             $castSummary
             
-            LONG-TERM MEMORY (established canon — respect relationships, past events, and prior posts):
+            LONG-TERM MEMORY (established canon; respect relationships, past events, and prior posts):
             $memoryBlock
             
             INSTRUCTIONS:
             - Generate 2 or 3 fresh, varied posts strictly grounded in the UNIVERSE DESCRIPTION:
-              1. Include at least 1 realistic NEWS post from a News Account—either pick a matching existing NEWS ACCOUNT via characterId, OR (especially if none match the universe yet) invent a realistic universe news outlet via newAccount with `isNewsOutlet = true` (e.g., local paper, cultural wire, city bulletin, tech/colony desk). The news post must read like a brief real journalism/breaking dispatch (2 to 4 short sentences — see LENGTH LIMITS below) referencing BOTH the UNIVERSE DESCRIPTION and happenings/trends from TIMELINE MEMORY.
+              1. Include at least 1 realistic NEWS post from a News Account: either pick a matching existing NEWS ACCOUNT via characterId, OR (especially if none match the universe yet) invent a realistic universe news outlet via newAccount with `isNewsOutlet = true` (e.g., local paper, cultural wire, city bulletin, tech/colony desk). The news post must read like a brief real journalism/breaking dispatch (2 to 4 short sentences; see LENGTH LIMITS below) referencing BOTH the UNIVERSE DESCRIPTION and happenings/trends from TIMELINE MEMORY.
               2. Include 1 post from a USER-MADE / MAIN CAST account (if any exist) OR another account.
               3. Include 1 post from a brand-new auto-generated community account (`newAccount` with `isNewsOutlet = false`) or recurring community account.
-            - LENGTH LIMITS (strict — always follow; shorter is better):
-              * Each post `textContent`: **2 to 4 SHORT sentences** (aim for 2-3; NEVER more than 4) — even news posts are a brief dispatch, not a full article with extra scenes, quotes, or background.
-              * Each comment `textContent`: **1 to 2 SHORT sentences** (aim for 1; NEVER more than 2) — a quick reaction, not a paragraph.
-            - POST VOICE DIVERSITY (strict): every post must sound unmistakably like its author's own voice — different rhythm, vocabulary, punctuation, and emoji habits. Never reuse another account's post template, opener, or sentence shape. MEMORY IS CONTEXT, NOT A STYLE TEMPLATE: do not copy phrasing or formatting from LONG-TERM MEMORY.
-            - COMMENT COUNTS PER POST (IMPORTANT — follow closely):
+            - LENGTH LIMITS (strict; always follow; shorter is better):
+              * Each post `textContent`: **2 to 4 SHORT sentences** (aim for 2-3; NEVER more than 4). Even news posts are a brief dispatch, not a full article with extra scenes, quotes, or background.
+              * Each comment `textContent`: **1 to 2 SHORT sentences** (aim for 1; NEVER more than 2). A quick reaction, not a paragraph.
+            - POST VOICE DIVERSITY (strict): every post must sound unmistakably like its author's own voice: different rhythm, vocabulary, punctuation, and emoji habits. Never reuse another account's post template, opener, or sentence shape. MEMORY IS CONTEXT, NOT A STYLE TEMPLATE: do not copy phrasing or formatting from LONG-TERM MEMORY.
+            - COMMENT COUNTS PER POST (IMPORTANT; follow closely):
               * If the post author is USER-MADE / MAIN CAST or a NEWS ACCOUNT -> include **6 to 12** distinct, natural comments in `comments`.
               * If the post author is an AUTO-GENERATED COMMUNITY ACCOUNT -> include **2 to 5** distinct, natural comments in `comments`.
               * Mix commenters across Main Cast, Recurring Community accounts, and brand-new auto-generated universe commenters (`newAccount` with `isNewsOutlet = false`).
             ${commentVarietyDirective(commentCount = 12)}
             ${newAccountVoiceDirective()}
-            - Keep posts and comments authentic and grounded in the universe—never robotic or meta.
-            - ACCOUNT MENTIONS (@handle) IN POSTS: In POST text, accounts may only `@mention` USER-CREATED accounts or the active user (`@${userProfile.username}`) using their exact `@username` handle — NEVER `@mention` or name a Starter Cast, News, or Community account in post text, even when such an account authored the post. (Any account above may still AUTHOR posts and COMMENTS; this restriction is only about mentions inside post text.)
+            - Keep posts and comments authentic and grounded in the universe, never robotic or meta.
+            - ACCOUNT MENTIONS (@handle) IN POSTS: In POST text, accounts may only `@mention` USER-CREATED accounts or the active user (`@${userProfile.username}`) using their exact `@username` handle. NEVER `@mention` or name a Starter Cast, News, or Community account in post text, even when such an account authored the post. (Any account above may still AUTHOR posts and COMMENTS; this restriction is only about mentions inside post text.)
               * Posts can shout out, call out, question, or quote only a USER-CREATED account or the active user by `@username`.
               * Comments are unrestricted: comments can `@mention` the post author, `@mention` another commenter on the same post to reply to them, or tag another `@username` from EXISTING ACCOUNTS. Use comment mentions organically where social banter makes sense, but do not put the same @mention at the start of every comment.
             - Set visualSuitabilityScore (0-100): high (70-95) for visual scenes or news events with clear imagery; low (10-35) for pure text opinions.
@@ -758,7 +762,7 @@ class SocialAiService(
             if (resolvedId == null && autoSpec == null) continue
 
             val text = stripNonCustomMentions(
-                limitSentences(
+                generatedProse(
                     item.optString("textContent", ""),
                     MAX_POST_SENTENCES,
                     MAX_POST_CHARS
@@ -770,6 +774,7 @@ class SocialAiService(
 
             val tag = item.optString("trendingTag", "").trim()
                 .removePrefix("#")
+                .replace(Regex("[–—―]"), "")
                 .takeIf { it.isNotBlank() && it != "null" }
             val score = item.optInt("visualSuitabilityScore", 0).coerceIn(0, 100)
             val scene = item.optString("photoScenePrompt", "").trim()
@@ -840,7 +845,7 @@ class SocialAiService(
             excludePostId = post.id
         )
         val castSummary = if (eligibleCharacters.isEmpty()) {
-            "(No existing accounts—invent brand-new universe commenters via newAccount with isNewsOutlet=false.)"
+            "(No existing accounts. Invent brand-new universe commenters via newAccount with isNewsOutlet=false.)"
         } else {
             eligibleCharacters.joinToString("\n") { c ->
                 val kind = when {
@@ -854,7 +859,7 @@ class SocialAiService(
         }
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
         val userCreatedSummary = if (userCreatedList.isEmpty()) {
-            "(None — return an empty `relationshipImpacts` array.)"
+            "(None. Return an empty `relationshipImpacts` array.)"
         } else {
             userCreatedList.joinToString("\n") { c ->
                 "- id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), currentScore=${c.relationshipScore}/100, currentTitle=\"${c.relationshipTitle}\"${loreDescriptor(c.loreDescription)}"
@@ -863,7 +868,7 @@ class SocialAiService(
         val existingBlock = if (existingCommentTexts.isEmpty()) {
             ""
         } else {
-            "\nALREADY POSTED COMMENTS (these show the echo pattern to avoid — do NOT repeat their wording, opener, punctuation, emoji, or sentence shape; add clearly different voices):\n" +
+            "\nALREADY POSTED COMMENTS (these show the echo pattern to avoid: do NOT repeat their wording, opener, punctuation, emoji, or sentence shape; add clearly different voices):\n" +
                 existingCommentTexts.joinToString("\n") { "- \"$it\"" }
         }
 
@@ -884,7 +889,7 @@ class SocialAiService(
             
             Active player: ${userProfile.name} (@${userProfile.username}, bio: "${userProfile.bio}"${playerLoreSuffix(userProfile)}).
             
-            LONG-TERM MEMORY (established canon — reactions must fit these relationships and past events):
+            LONG-TERM MEMORY (established canon; reactions must fit these relationships and past events):
             $memoryBlock
             
             EXISTING ACCOUNTS:
@@ -896,12 +901,12 @@ class SocialAiService(
             THIS POST:
             $postAuthorName (@$postAuthorHandle) posted on the social feed:
             "${post.textContent}"
-            ${if (postBitmap != null) "They also attached the photo shown above—react naturally to what is visible in the photo too." else ""}
+            ${if (postBitmap != null) "They also attached the photo shown above. React naturally to what is visible in the photo too." else ""}
             $mentionedPostBlock
             $existingBlock
             
             Generate between $minComments and $maxComments authentic, distinct comments from accounts who fit the UNIVERSE DESCRIPTION, plus a realistic like count (10 to 90).
-            - LENGTH LIMIT (strict): each comment `textContent` is **1 to 2 SHORT sentences** (aim for 1; never more than 2) — a quick reaction, not a paragraph.
+            - LENGTH LIMIT (strict): each comment `textContent` is **1 to 2 SHORT sentences** (aim for 1; never more than 2). A quick reaction, not a paragraph.
             ${commentVarietyDirective(commentCount = maxComments, hasExisting = existingCommentTexts.isNotEmpty())}
             ${newAccountVoiceDirective()}
             - IMPORTANT: Whenever a USER-CREATED account comments or reacts, match their tone directly to their `relationshipWithUser` title and `-100..+100` score (warm/supportive if positive, skeptical/guarded near 0 or conflicted titles like "Disliked Friend", sharp/hostile if negative).
@@ -911,7 +916,7 @@ class SocialAiService(
             - For `relationshipImpacts`: ONLY include accounts from USER-CREATED ACCOUNTS above that were genuinely impacted by this post (including any USER-CREATED account `@mentioned` by the player; empty array if none exist or none were impacted). Provide `characterId`, `scoreDelta` (-25 to +25), a fresh random `newTitle` (e.g. "Disliked Friend", "Loyal Cheerleader", "Annoyed Rival"), `sentiment`, and `thought` (1-2 SHORT sentences).
         """.trimIndent()
 
-        // The post's image is attached only here — comments reacting to that exact post.
+        // The post's image is attached only here, for comments reacting to that exact post.
         val jsonText = generateJsonText(
             prompt = promptText,
             jsonHint = """{"comments":[{"characterId":string|null,"newAccount":{"name":string,"username":string,"bio":string,"personalityPrompt":string,"isNewsOutlet":boolean (optional)}|null,"textContent":string}],"extraLikes":integer,"resultSummary":string,"impactSummary":string,"relationshipImpacts":[{"characterId":string,"scoreDelta":integer,"newTitle":string,"sentiment":string,"thought":string}]}""",
@@ -941,7 +946,7 @@ class SocialAiService(
             maxComments = maxComments
         )
         val resultSummary = stripNonCustomMentions(
-            limitSentences(
+            generatedProse(
                 root.optString("resultSummary", ""),
                 MAX_SUMMARY_SENTENCES,
                 MAX_SUMMARY_CHARS
@@ -950,7 +955,7 @@ class SocialAiService(
             allowedHandles = setOf(userProfile.username)
         )
         val impactSummary = stripNonCustomMentions(
-            limitSentences(
+            generatedProse(
                 root.optString("impactSummary", ""),
                 MAX_SUMMARY_SENTENCES,
                 MAX_SUMMARY_CHARS
@@ -995,14 +1000,14 @@ class SocialAiService(
                 if (charId.isBlank() || charId !in userCreatedIds || !seenIds.add(charId)) continue
                 val rawThought = obj.optString("thought", "").trim()
                 if (rawThought.isBlank() || rawThought == "null") continue
-                val thought = limitSentences(
+                val thought = generatedProse(
                     rawThought,
                     MAX_SUMMARY_SENTENCES,
                     MAX_SUMMARY_CHARS
                 )
                 val delta = obj.optInt("scoreDelta", 0).coerceIn(-35, 35)
-                val newTitle = obj.optString("newTitle", "").trim().takeIf { it != "null" }.orEmpty()
-                val sentiment = obj.optString("sentiment", "Impacted").trim()
+                val newTitle = softenDashes(obj.optString("newTitle", "").trim().takeIf { it != "null" }.orEmpty())
+                val sentiment = softenDashes(obj.optString("sentiment", "Impacted").trim())
                     .takeIf { it.isNotBlank() && it != "null" } ?: "Impacted"
                 add(
                     RelationshipImpact(
@@ -1026,7 +1031,7 @@ class SocialAiService(
         val memoryBlock = memory.renderPublic(AiMemoryBudget.DEEP)
         val accountList = eligibleCharacters.filter { it.isUserCreated }.take(16).joinToString("\n") { c ->
             "- [USER-CREATED] ${c.name} (@${c.username}): ${c.bio}${loreDescriptor(c.loreDescription)}"
-        }.ifBlank { "(No custom accounts yet — center the event on the active user, the universe, and named places/groups rather than specific accounts)" }
+        }.ifBlank { "(No custom accounts yet. Center the event on the active user, the universe, and named places/groups rather than specific accounts)" }
 
         val prompt = """
             Generate a fresh, unexpected random social/world EVENT for the user inside this universe.
@@ -1038,17 +1043,17 @@ class SocialAiService(
             KEY ACCOUNTS IN UNIVERSE:
             $accountList
             
-            LONG-TERM MEMORY (all canon so far — build on it, and do NOT repeat any event already listed):
+            LONG-TERM MEMORY (all canon so far; build on it, and do NOT repeat any event already listed):
             $memoryBlock
             
             REQUIREMENTS:
             - Create 1 compelling random event that feels natural and exciting for this specific universe, weaving in player/character origins, abilities, or appearance from their backgroundDescription where relevant:
               * `title`: one short phrase.
-              * `description`: **3 to 5 sentences total** (aim for 4; NEVER more than 5) — vivid but tight: the setup, what just changed / the twist, and why it matters now. No extra backstory paragraphs or scene-setting padding.
+              * `description`: **3 to 5 sentences total** (aim for 4; NEVER more than 5). Vivid but tight: the setup, what just changed / the twist, and why it matters now. No extra backstory paragraphs or scene-setting padding.
               * `involvedNote`: at most 1 short sentence naming who or what is involved (or empty if none).
-            - Only name or `@mention` USER-CREATED accounts or the active user in `title`, `description`, `involvedNote`, and `options` — NEVER name or `@mention` a Starter Cast, News, or Community account.
+            - Only name or `@mention` USER-CREATED accounts or the active user in `title`, `description`, `involvedNote`, and `options`: NEVER name or `@mention` a Starter Cast, News, or Community account.
             - Continue established storylines where it feels natural, and escalate consequences of past player choices instead of ignoring them.
-            - Provide **exactly 3** distinct `options` representing meaningfully different ways ${userProfile.name} can respond. Each option: `title` one short phrase; `description` **1 to 3 SHORT sentences** (aim for 1-2) saying what the player does and its immediate hook — do NOT narrate the outcome (that comes after they choose); `toneHint` a word or two.
+            - Provide **exactly 3** distinct `options` representing meaningfully different ways ${userProfile.name} can respond. Each option: `title` one short phrase; `description` **1 to 3 SHORT sentences** (aim for 1-2) saying what the player does and its immediate hook. Do NOT narrate the outcome (that comes after they choose); `toneHint` a word or two.
             - Keep everything tight, vivid, and grounded in the universe. Brevity is strict: when in doubt, cut a sentence rather than add one.
         """.trimIndent()
 
@@ -1065,12 +1070,12 @@ class SocialAiService(
         val root = JSONObject(jsonText)
         val allowedHandles = setOf(userProfile.username)
         val title = stripNonCustomMentions(
-            root.optString("title", "Unexpected Twist").trim().ifBlank { "Unexpected Twist" },
+            softenDashes(root.optString("title", "Unexpected Twist").trim().ifBlank { "Unexpected Twist" }),
             eligibleCharacters,
             allowedHandles = allowedHandles
         ).ifBlank { "Unexpected Twist" }
         val description = stripNonCustomMentions(
-            limitSentences(
+            generatedProse(
                 root.optString("description", ""),
                 MAX_EVENT_DESCRIPTION_SENTENCES,
                 MAX_EVENT_DESCRIPTION_CHARS
@@ -1079,7 +1084,7 @@ class SocialAiService(
             allowedHandles = allowedHandles,
             dropMentionSentences = true
         )
-        val rawInvolvedNote = limitSentences(
+        val rawInvolvedNote = generatedProse(
             root.optString("involvedNote", "").trim().takeIf { it != "null" }.orEmpty(),
             MAX_SUMMARY_SENTENCES,
             MAX_EVENT_NOTE_CHARS
@@ -1095,12 +1100,12 @@ class SocialAiService(
             for (i in 0 until optionsArr.length()) {
                 val obj = optionsArr.optJSONObject(i) ?: continue
                 val optTitle = stripNonCustomMentions(
-                    obj.optString("title", "").trim(),
+                    softenDashes(obj.optString("title", "").trim()),
                     eligibleCharacters,
                     allowedHandles = allowedHandles
                 )
                 val optDesc = stripNonCustomMentions(
-                    limitSentences(
+                    generatedProse(
                         obj.optString("description", ""),
                         MAX_EVENT_OPTION_SENTENCES,
                         MAX_EVENT_OPTION_CHARS
@@ -1108,7 +1113,7 @@ class SocialAiService(
                     eligibleCharacters,
                     allowedHandles = allowedHandles
                 )
-                val tone = obj.optString("toneHint", "").trim().takeIf { it != "null" }.orEmpty()
+                val tone = softenDashes(obj.optString("toneHint", "").trim().takeIf { it != "null" }.orEmpty())
                 if (optTitle.isNotBlank()) {
                     options.add(EventOptionSpec(optTitle, optDesc, tone))
                 }
@@ -1157,9 +1162,9 @@ class SocialAiService(
             PRIVATE D20 INFLUENCE: $clampedD20/20 ($tier)
             - Let this roll strongly shape the outcome:
               * 1 (Critical Failure): dramatic misfire, awkward backlash, or comedic disaster.
-              * 2–7 (Setback): complication, misunderstanding, or friction with unexpected side effects.
-              * 8–13 (Mixed Twist): partial win with a catch, debate, or intriguing compromise.
-              * 14–19 (Strong Success): smooth payoff, praise, momentum, and positive attention.
+              * 2-7 (Setback): complication, misunderstanding, or friction with unexpected side effects.
+              * 8-13 (Mixed Twist): partial win with a catch, debate, or intriguing compromise.
+              * 14-19 (Strong Success): smooth payoff, praise, momentum, and positive attention.
               * 20 (Critical Triumph): unforgettable viral win, major admiration, or game-changing breakthrough.
             - NEVER mention the d20, the number, dice, rolls, or tier labels in any output field.
               Write it as an organic in-universe outcome that only you know was shaped by the roll.
@@ -1173,11 +1178,11 @@ class SocialAiService(
 
         val accountSummary = eligibleCharacters.filter { it.isUserCreated }.take(16).joinToString("\n") { c ->
             "- [USER-CREATED] id=\"${c.id}\", ${c.name} (@${c.username}): ${voiceDescriptor(c).take(140)}${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
-        }.ifBlank { "(No custom accounts yet — center the outcome on the active user and the universe)" }
+        }.ifBlank { "(No custom accounts yet. Center the outcome on the active user and the universe)" }
 
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
         val userCreatedSummary = if (userCreatedList.isEmpty()) {
-            "(None — return an empty `relationshipImpacts` array.)"
+            "(None. Return an empty `relationshipImpacts` array.)"
         } else {
             userCreatedList.joinToString("\n") { c ->
                 "- id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), currentScore=${c.relationshipScore}/100, currentTitle=\"${c.relationshipTitle}\"${loreDescriptor(c.loreDescription)}"
@@ -1185,7 +1190,7 @@ class SocialAiService(
         }
 
         val regenHint = if (!previousResultDescription.isNullOrBlank()) {
-            "\nREGENERATION REQUEST: Produce a fresh, meaningfully different outcome angle and different account reactions than this previous take:\n\"${stripD20References(previousResultDescription).take(240)}\"\n"
+            "\nREGENERATION REQUEST: Produce a fresh, meaningfully different outcome angle and different account reactions than this previous take:\n\"${softenDashes(stripD20References(previousResultDescription)).take(240)}\"\n"
         } else {
             ""
         }
@@ -1196,7 +1201,7 @@ class SocialAiService(
             UNIVERSE DESCRIPTION:
             $universe
             
-            LONG-TERM MEMORY (established canon — outcomes must respect prior events, posts, and relationships):
+            LONG-TERM MEMORY (established canon; outcomes must respect prior events, posts, and relationships):
             $memoryBlock
             
             ACCOUNTS IN UNIVERSE:
@@ -1215,7 +1220,7 @@ class SocialAiService(
             $regenHint
             
             Return:
-            - `resultDescription`: 2-3 SHORT, vivid sentences detailing how the choice played out (never more than 3; reflecting existing relationship titles/scores of user-created characters where involved, and optionally referencing/tagging only USER-CREATED accounts or the active user by `@username` — NEVER name or `@mention` a Starter Cast, News, or Community account in any output field).
+            - `resultDescription`: 2-3 SHORT, vivid sentences detailing how the choice played out (never more than 3; reflecting existing relationship titles/scores of user-created characters where involved, and optionally referencing/tagging only USER-CREATED accounts or the active user by `@username`. NEVER name or `@mention` a Starter Cast, News, or Community account in any output field).
             - `impactSummary`: 1-2 SHORT sentences describing the lasting social/universe impact (reputation, cast dynamics, buzz).
             - `shortPopupSummary`: Under 260 characters and at most 2 short sentences, capturing the gist of the result & impact for a top notification banner.
             - `relationshipImpacts`: ONLY include USER-CREATED accounts from the tracking list above who were genuinely impacted by this event (empty array if none exist or none were impacted). Provide exact `characterId`, `scoreDelta` (-35 to +35), a fresh random `newTitle` reflecting the updated relationship (e.g. "Disliked Friend", "Shaken Ally", "Sworn Rival", "Ride-or-Die"), `sentiment`, and `thought` (1-2 SHORT sentences).
@@ -1234,7 +1239,7 @@ class SocialAiService(
         val root = JSONObject(jsonText)
         val allowedHandles = setOf(userProfile.username)
         val resultDescription = stripNonCustomMentions(
-            limitSentences(
+            generatedProse(
                 stripD20References(root.optString("resultDescription", "")),
                 MAX_EVENT_RESULT_SENTENCES,
                 MAX_EVENT_RESULT_CHARS
@@ -1244,7 +1249,7 @@ class SocialAiService(
             dropMentionSentences = true
         ).ifBlank { "Your decision sent a ripple across the timeline as the community reacted." }
         val impactSummary = stripNonCustomMentions(
-            limitSentences(
+            generatedProse(
                 stripD20References(root.optString("impactSummary", "")),
                 MAX_SUMMARY_SENTENCES,
                 MAX_SUMMARY_CHARS
@@ -1254,7 +1259,7 @@ class SocialAiService(
             dropMentionSentences = true
         ).ifBlank { "The community took notice of how ${chosenOption.title} unfolded." }
         val shortPopup = stripNonCustomMentions(
-            limitSentences(
+            generatedProse(
                 stripD20References(root.optString("shortPopupSummary", ""))
                     .ifBlank { resultDescription },
                 MAX_SUMMARY_SENTENCES,
@@ -1308,7 +1313,7 @@ class SocialAiService(
         }
 
         val castSummary = if (eligibleCharacters.isEmpty()) {
-            "(No existing accounts—invent 1 to 2 universe commenters via newAccount.)"
+            "(No existing accounts. Invent 1 to 2 universe commenters via newAccount.)"
         } else {
             eligibleCharacters.joinToString("\n") { c ->
                 val kind = when {
@@ -1322,7 +1327,7 @@ class SocialAiService(
         }
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
         val userCreatedSummary = if (userCreatedList.isEmpty()) {
-            "(None — return empty `relationshipImpacts`)"
+            "(None. Return empty `relationshipImpacts`)"
         } else {
             userCreatedList.joinToString("\n") { c ->
                 "- id=\"${c.id}\", name=\"${c.name}\", currentScore=${c.relationshipScore}/100, currentTitle=\"${c.relationshipTitle}\"${loreDescriptor(c.loreDescription)}"
@@ -1356,7 +1361,7 @@ class SocialAiService(
             
             Active player: ${userProfile.name} (@${userProfile.username}${playerLoreSuffix(userProfile)}).
             
-            LONG-TERM MEMORY (established canon — respect prior relationships, events, and posts):
+            LONG-TERM MEMORY (established canon; respect prior relationships, events, and posts):
             $memoryBlock
             
             ELIGIBLE EXISTING ACCOUNTS:
@@ -1383,7 +1388,7 @@ class SocialAiService(
             ${newAccountVoiceDirective()}
             - Match any USER-CREATED character's reply tone directly to their `relationshipWithUser` title and `-100..+100` score, and respect character/player backstory, abilities, and appearance from `backgroundDescription`.
             - In `relationshipImpacts`, include any USER-CREATED account whose relationship shifted because of the user's comment or `@mention` (with `scoreDelta` -20..+20, a fresh random `newTitle`, `sentiment`, and `thought` in 1-2 SHORT sentences), or empty array if none shifted.
-            - LENGTH LIMIT (strict): each reply `textContent` is **1 to 2 SHORT sentences** (aim for 1; never more than 2) — a quick conversational reaction, not a paragraph.
+            - LENGTH LIMIT (strict): each reply `textContent` is **1 to 2 SHORT sentences** (aim for 1; never more than 2). A quick conversational reaction, not a paragraph.
         """.trimIndent()
 
         val jsonText = generateJsonText(
@@ -1446,7 +1451,7 @@ class SocialAiService(
         val parsed = runCatching {
             JSONObject(jsonText).optString("title", "").trim()
         }.getOrDefault("").ifBlank { jsonText.trim().trim('"') }
-        return parsed.takeIf { it.isNotBlank() && it != "null" } ?: titleType.label
+        return softenDashes(parsed.takeIf { it.isNotBlank() && it != "null" } ?: titleType.label)
     }
 
     suspend fun streamDirectMessageReply(
@@ -1499,19 +1504,22 @@ class SocialAiService(
             $relationshipBlock
             $otherAccountsBlock
             
-            LONG-TERM MEMORY (your persistent knowledge — never contradict it, and never quote another account's private DMs):
+            LONG-TERM MEMORY (your persistent knowledge; never contradict it, and never quote another account's private DMs):
             $privateMemoryBlock
             
             Rules:
             - Stay completely in character as ${character.name} within this universe.
             - You can naturally `@mention` or talk about other known accounts using their `@username` handle (especially if the player mentions them or timeline drama connects to them).
-            - Reply naturally like real direct messages—concise (1 to 4 short sentences), expressive, personal, never breaking character or mentioning AI/prompts.
+            - Reply naturally like real direct messages: concise (1 to 4 short sentences), expressive, personal, never breaking character or mentioning AI/prompts.
+            - $PROSE_STYLE_RULE
         """.trimIndent()
 
         val history = recentMessages.takeLast(16).map { msg ->
             BeaverChatMessage(
                 role = if (msg.isFromUser) "user" else "assistant",
-                content = msg.textContent
+                // The player's own words stay verbatim; only prior AI replies
+                // are softened, so legacy messages stop re-teaching the habit.
+                content = if (msg.isFromUser) msg.textContent else softenDashes(msg.textContent)
             )
         }
 
@@ -1519,13 +1527,16 @@ class SocialAiService(
             messages = listOf(BeaverChatMessage("system", systemInstruction)) +
                 history +
                 BeaverChatMessage("user", userMessage),
-            onPartialText = onPartialText
+            // Partials are cumulative snapshots, so softening each one keeps
+            // even the live preview free of em dashes.
+            onPartialText = { partial -> onPartialText(softenDashes(partial)) }
         )
 
-        if (replyText.isBlank()) {
+        val cleanedReply = softenDashes(replyText)
+        if (cleanedReply.isBlank()) {
             throw IllegalStateException("Model returned an empty reply.")
         }
-        return replyText
+        return cleanedReply
     }
 
     suspend fun generateProactiveDm(
@@ -1572,12 +1583,12 @@ class SocialAiService(
             $candidateBlock
             
             INSTRUCTIONS:
-            - Pick ONE fitting account from CANDIDATE ACCOUNTS (prefer variety—do not pick someone just to repeat their recentDmSnippet; if they have a strong or shifting relationship, bio/description hook, or relevant ability/origin, pick them!).
+            - Pick ONE fitting account from CANDIDATE ACCOUNTS (prefer variety: do not pick someone just to repeat their recentDmSnippet; if they have a strong or shifting relationship, bio/description hook, or relevant ability/origin, pick them!).
             - Write a natural, unprompted first DM (`messageText`, 1 to 3 short sentences) sent TO ${userProfile.name}:
               * Ask a specific question, follow up on something the player posted/commented/chose in an event, OR bring up something tied to their bio+description (backstory, abilities, appearance) and the universe.
               * Strongly reflect the sender's `relationshipWithUser` title and `-100..+100` score (e.g., affectionate/hyped for friends/crushes, playful/snarky for rivals/frenemies, sharp/suspicious/confrontational for enemies/nemeses, curious icebreaker for acquaintances).
               * You can naturally `@mention` other accounts from CANDIDATE ACCOUNTS using their `@username` handle when asking about mutuals, gossip, or recent timeline moments.
-              * Keep it conversational like a real text/DM—never robotic or meta.
+              * Keep it conversational like a real text/DM, never robotic or meta.
         """.trimIndent()
 
         val jsonText = generateJsonText(
@@ -1594,7 +1605,7 @@ class SocialAiService(
         val validIds = shuffledCandidates.map { it.id }.toSet()
         val chosenId = root.optString("characterId", "").trim()
             .takeIf { it in validIds } ?: shuffledCandidates.first().id
-        val messageText = root.optString("messageText", "").trim()
+        val messageText = softenDashes(root.optString("messageText", "").trim())
         if (messageText.isBlank() || messageText == "null") {
             throw IllegalStateException("Model returned an empty proactive DM message.")
         }

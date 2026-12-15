@@ -9,6 +9,7 @@ import com.example.ai.AiMemorySnapshot
 import com.example.ai.AutoAccountSpec
 import com.example.ai.RelationshipImpact
 import com.example.ai.SocialAiService
+import com.example.ai.softenDashes
 import com.example.ai.stripNonCustomMentions
 import com.example.data.local.AccountThought
 import com.example.data.local.AiCharacterEntity
@@ -915,10 +916,12 @@ class AiSocialMediaRepository(
             } else {
                 "auto_${UUID.randomUUID().toString().take(8)}"
             },
-            name = autoSpec.name,
+            // Backstop: specs are softened at parse time in SocialAiService,
+            // but never persist an em dash even if a spec arrives another way.
+            name = softenDashes(autoSpec.name).ifBlank { cleanHandle },
             username = cleanHandle,
-            bio = autoSpec.bio,
-            personalityPrompt = autoSpec.personalityPrompt,
+            bio = softenDashes(autoSpec.bio),
+            personalityPrompt = softenDashes(autoSpec.personalityPrompt),
             avatarPath = null,
             accentIndex = (0..4).random(),
             followerCount = if (isNews) (8500..45000).random() else (45..2400).random(),

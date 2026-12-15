@@ -395,7 +395,7 @@ class BeaverNetClient(
 
     private fun keyIssueMessage(httpCode: Int): String =
         "BeaverNet rejected this request as a key usage issue (HTTP $httpCode). " +
-            "Generation is paused — re-check your BeaverNet key/usage at net.beaverai.org " +
+            "Generation is paused, so re-check your BeaverNet key/usage at net.beaverai.org " +
             "(reset it or paste a key with usage left), then press Continue to resume. " +
             "Cancelling stops this generation; anything already generated stays saved."
 

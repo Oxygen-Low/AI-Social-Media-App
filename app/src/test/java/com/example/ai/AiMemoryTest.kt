@@ -238,6 +238,45 @@ class AiMemoryTest {
     }
 
     @Test
+    fun `stored em dashes never reach rendered memory`() {
+        val dashPost = recentPost.copy(textContent = "New mugs — still warm from the kiln.")
+        val dashComment = comments.single().copy(textContent = "That glaze — gorgeous.")
+        val dashEvent = event.copy(
+            title = "Pier Art Walk — opening night",
+            description = "A pop-up gallery opened — and everyone came.",
+            resultDescription = "The crowd loved it — loudly.",
+            impactSummary = "The scene buzzed — all week."
+        )
+        val dashMessages = mayaMessages.mapIndexed { index, message ->
+            if (index == 0) message.copy(textContent = "hello — there, early days") else message
+        }
+        val mem = AiMemorySnapshot(
+            userProfile = user,
+            characters = listOf(maya, leo),
+            historyEntries = listOf(dashEvent, userPost),
+            posts = listOf(oldPost, dashPost),
+            comments = listOf(dashComment),
+            messages = dashMessages + leoMessages,
+            nowMs = now
+        ).toMemory()
+
+        val public = mem.renderPublic(AiMemoryBudget.STANDARD)
+        assertFalse(public.contains('—'))
+        assertFalse(public.contains('–'))
+        assertTrue(public.contains("New mugs, still warm"))
+        assertTrue(public.contains("That glaze, gorgeous."))
+
+        val privateText = mem.renderPrivateDm(
+            character = maya,
+            budget = AiMemoryBudget.DEEP,
+            recentMessagesKeptAsTurns = 2
+        )
+        assertFalse(privateText.contains('—'))
+        assertFalse(privateText.contains('–'))
+        assertTrue(privateText.contains("hello, there, early days"))
+    }
+
+    @Test
     fun `excluded post is not repeated in timeline memory`() {
         val text = memory().renderPublic(AiMemoryBudget.STANDARD, excludePostId = recentPost.id)
 

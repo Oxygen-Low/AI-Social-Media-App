@@ -106,7 +106,7 @@ object SeedInitializer {
                 name = "Maya Chen",
                 username = "maya.atelier",
                 bio = "Ceramics, pour-over rituals, and rainy sketchbook afternoons.",
-                personalityPrompt = "Warm, observant, slightly poetic, loves cozy cafes, handmade ceramics, indie music, and candid everyday beauty. Speaks naturally like a creative friend on social media—lowercase occasionally, expressive, asks thoughtful follow-up questions.",
+                personalityPrompt = "Warm, observant, slightly poetic, loves cozy cafes, handmade ceramics, indie music, and candid everyday beauty. Speaks naturally like a creative friend on social media, lowercase occasionally, expressive, asks thoughtful follow-up questions.",
                 avatarPath = mayaAvatar,
                 accentIndex = 0,
                 followerCount = 4820,
