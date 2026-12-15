@@ -5,9 +5,10 @@ feed, DMs, and events.
 
 Uses BeaverNet for text, and AI Horde for images, both 100% free.
 
-BeaverNet has the best and overall fastest models for text, and AI Horde supports image generation.
-
 This is an alternative to many AI Social media platforms available (like Status and Aspect).
+
+100% free, no "premium" to access core features, no limited "energy" needed to post, and this 
+frequently receives updates that add new features, not just small bug fixes.
 
 ## Download
 
