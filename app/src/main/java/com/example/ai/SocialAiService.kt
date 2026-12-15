@@ -220,6 +220,199 @@ private fun truncateAtWordBoundary(text: String, maxChars: Int): String {
     return head + "…"
 }
 
+/**
+ * Distinct speech fingerprints. When an account's stored personality is too
+ * vague to anchor a real voice (or a model invents yet another "friendly
+ * local"), one of these is assigned deterministically from the account's id so
+ * neighbors stop sounding interchangeable.
+ */
+private val DISTINCT_VOICE_STYLES = listOf(
+    "clipped and casual — short fragments, lowercase starts, punctuation often left off",
+    "dry and deadpan — one-liners, almost no exclamation marks or emoji",
+    "warm and effusive — genuine compliments, one or two emoji, asks a friendly question",
+    "formal and precise — complete sentences, no slang, polite and a little old-fashioned",
+    "chaotic and playful — run-on lowercase, exaggerated reactions, absurd comparisons",
+    "loud and hyped — ALL-CAPS bursts, short punchy sentences, high energy",
+    "nerdy and exact — names the specific detail, number, or technique involved",
+    "skeptical and probing — polite pushback, pointed questions, dry wit",
+    "soft-spoken and supportive — gentle reassurance, focuses on how people feel",
+    "local and slangy — universe-specific in-jokes and shorthand",
+    "self-deprecating — turns the topic into a personal mishap or confession",
+    "newsy and analytical — detached observation, context, cause and effect",
+    "poetic and sensory — image-heavy, rhythm-focused, notices small details",
+    "blunt and practical — gives advice or a verdict in as few words as possible",
+    "over-enthusiastic fan — repeated letters, keysmash-adjacent excitement, exclamation marks",
+    "polite but confused — asks for clarification in a measured way"
+)
+
+private val GENERIC_VOICE_MARKERS = listOf(
+    "authentic local voice",
+    "friendly, casual",
+    "casual neighborhood regular",
+    "short, witty local",
+    "witty local replies",
+    "neighborhood regular",
+    "generic personality",
+    "typical local"
+)
+
+private val COMMENT_COMPARISON_STOPWORDS = setOf(
+    "a", "an", "the", "this", "that", "these", "those", "is", "are", "was", "were",
+    "be", "been", "being", "it", "its", "to", "of", "in", "on", "for", "with", "and",
+    "or", "but", "so", "just", "really", "very", "i", "you", "we", "they", "he", "she",
+    "my", "your", "our", "their", "me", "us", "them", "at", "as", "by", "from",
+    "about", "like", "im", "dont", "cant", "thats", "lol", "omg", "yes", "yeah",
+    "no", "not", "do", "does", "did", "have", "has", "had", "will", "would", "can",
+    "could", "should", "get", "got", "go", "going", "here", "there", "what", "who",
+    "how", "why", "when", "where", "all", "too", "than"
+)
+
+private val DISTINCT_COMMENT_STRUCTURES = listOf(
+    "very short burst (2-6 words), no emoji",
+    "one dry joke or deadpan observation",
+    "warm two-sentence reaction with one specific compliment",
+    "question to the author or another commenter",
+    "lowercase reaction with no end punctuation",
+    "mild disagreement or skeptical follow-up",
+    "reply to an earlier commenter using their @username",
+    "personal anecdote or confession sparked by the post",
+    "universe-specific in-joke or local reference",
+    "an ALL-CAPS or repeated-letter burst of excitement",
+    "newsy context or factual add-on",
+    "emoji-only or almost-emoji-only reaction (use at most once)"
+)
+
+internal fun isGenericVoice(personality: String): Boolean {
+    val clean = personality.trim().lowercase()
+    if (clean.isBlank() || clean.length < 35) return true
+    return GENERIC_VOICE_MARKERS.any { clean.contains(it) }
+}
+
+internal fun derivedVoiceStyle(seed: String): String {
+    val index = (seed.hashCode() and 0x7fffffff) % DISTINCT_VOICE_STYLES.size
+    return DISTINCT_VOICE_STYLES[index]
+}
+
+internal fun distinctiveFallbackVoice(seed: String): String =
+    "Specific local voice — ${derivedVoiceStyle(seed)}."
+
+/** Lowercased word tokens used only to spot format echo between comments. */
+internal fun commentComparisonWords(text: String): List<String> =
+    text.lowercase()
+        .replace(Regex("""@[a-z0-9._]+"""), " ")
+        .replace(Regex("""https?://\S+"""), " ")
+        .replace(Regex("""[^a-z0-9\s']+"""), " ")
+        .replace(Regex("""[\s']+"""), " ")
+        .trim()
+        .split(' ')
+        .filter { it.isNotBlank() }
+
+/**
+ * True when two comments are effectively the same format: identical wording,
+ * the same opening phrase, or almost all the same content words. Kept fairly
+ * conservative so genuinely different voices are not filtered out.
+ */
+internal fun commentsTooSimilar(first: String, second: String): Boolean {
+    val a = commentComparisonWords(first)
+    val b = commentComparisonWords(second)
+    if (a.isEmpty() || b.isEmpty()) return false
+    if (a == b) return true
+
+    val shortest = minOf(a.size, b.size)
+    if (shortest >= 2) {
+        val openerSize = minOf(3, shortest)
+        if (a.take(openerSize) == b.take(openerSize)) return true
+    }
+
+    // Same bookends + same length reads as the same template even when the
+    // middle words change ("The lighting is unreal." / "The framing is unreal.").
+    if (a.size == b.size && a.size <= 10 && a.first() == b.first() && a.last() == b.last()) {
+        return true
+    }
+
+    // Same emoji punctuation around a similarly-sized remark is another common
+    // batch-generation echo.
+    val emojiA = emojiSignature(first)
+    val emojiB = emojiSignature(second)
+    if (emojiA.isNotEmpty() && emojiA == emojiB &&
+        a.first() == b.first() && kotlin.math.abs(a.size - b.size) <= 2
+    ) {
+        return true
+    }
+
+    val contentA = a.filterNot { it in COMMENT_COMPARISON_STOPWORDS }.toSet()
+    val contentB = b.filterNot { it in COMMENT_COMPARISON_STOPWORDS }.toSet()
+    if (contentA.isEmpty() || contentB.isEmpty()) return false
+    val union = contentA.union(contentB).size
+    return contentA.intersect(contentB).size.toDouble() / union >= 0.75
+}
+
+private fun emojiSignature(text: String): String =
+    text.filter { ch ->
+        ch.code !in 32..126 && !ch.isLetterOrDigit() && !ch.isWhitespace()
+    }
+
+/**
+ * Drops comments that echo an earlier comment's format. [existingTexts] covers
+ * comments already on the post (top-ups) and comments already generated for
+ * other posts in the same batch; [maxComments] caps the result.
+ */
+internal fun filterDistinctComments(
+    drafts: List<GeneratedCommentDraft>,
+    existingTexts: List<String> = emptyList(),
+    maxComments: Int = Int.MAX_VALUE
+): List<GeneratedCommentDraft> {
+    if (drafts.isEmpty() || maxComments <= 0) return emptyList()
+    val kept = mutableListOf<GeneratedCommentDraft>()
+    val seen = existingTexts.toMutableList()
+    for (draft in drafts) {
+        if (kept.size >= maxComments) break
+        val echoes = seen.any { commentsTooSimilar(draft.textContent, it) }
+        // Compare later candidates against rejected echoes too, so a whole
+        // family of "The X is unreal." comments cannot slip through.
+        seen += draft.textContent
+        if (echoes) continue
+        kept += draft
+    }
+    return kept
+}
+
+internal fun commentDiversityBlock(commentCount: Int, hasExisting: Boolean = false): String {
+    val structures = DISTINCT_COMMENT_STRUCTURES.shuffled()
+        .take(commentCount.coerceIn(1, DISTINCT_COMMENT_STRUCTURES.size))
+        .mapIndexed { index, structure -> "  ${index + 1}. $structure" }
+        .joinToString("\n")
+    val echoRule = if (hasExisting) {
+        "The comments already on this thread show the current rhythm — deliberately break it. Do not reuse their openers, emoji, capitalization, sentence length, or punctuation."
+    } else {
+        "No two comments may share the same template (two \"This is X!\" reactions, two \"The X is Y\" observations, two identical emoji endings, etc.)."
+    }
+    val replyRule = if (commentCount >= 4) {
+        "- At most one comment may open with an @mention. At least one must reply directly to an earlier commenter by @username; the rest should react to the post itself."
+    } else {
+        "- Do not have both comments open with an @mention or share the same sentence shape."
+    }
+    // Built line-by-line (not a raw string + trimIndent): a multiline
+    // interpolation inside trimIndent() defeats the common-indent trim and
+    // leaves the first numbered line indented while the rest are not.
+    return buildString {
+        appendLine("COMMENT DIVERSITY (CRITICAL — accounts must not all sound like one predictable AI):")
+        appendLine("- Each account comments in its own established voice. Never borrow another account's words, cadence, slang, punctuation, or emoji habits.")
+        appendLine("- Assign one of these structures to each comment; use each at most once and vary them:")
+        appendLine(structures)
+        appendLine("- $echoRule")
+        appendLine("- Do not start more than one comment with the same word or phrase. Mix lengths: at least one very short burst, at least one one-sentence remark, and no more than one or two two-sentence comments.")
+        append(replyRule)
+    }
+}
+
+internal fun newAccountVoiceBlock(): String = """
+    NEW-ACCOUNT VOICE RULES (critical):
+    - Every `newAccount` is a specific person, not a generic archetype. Its `personalityPrompt` must describe a concrete speaking style: typical sentence length, formality, favorite words/slang, emoji/punctuation habits, and 1-2 specific obsessions.
+    - Never reuse another account's personality description, bio template, verbal tic, or opener style. Generic lines such as "friendly local", "casual neighborhood regular", or "authentic universe voice" are forbidden.
+    - New accounts in the same response must sound unmistakably different from each other when read side by side.
+""".trimIndent()
+
 class SocialAiService(
     private val beaverApiKeyProvider: suspend () -> String,
     private val hordeApiKeyProvider: suspend () -> String,
@@ -267,9 +460,17 @@ class SocialAiService(
             .replace(Regex("[^a-z0-9._]"), "")
             .ifBlank { name.lowercase().replace(Regex("[^a-z0-9]"), "").take(16).ifBlank { "member" } }
         val bio = obj.optString("bio", "").trim().takeIf { it != "null" }.orEmpty()
-        val personality = obj.optString("personalityPrompt", "").trim()
+        val rawPersonality = obj.optString("personalityPrompt", "").trim()
             .takeIf { it.isNotBlank() && it != "null" }
-            ?: "Authentic local voice in this universe."
+            .orEmpty()
+        // A generic voice is what makes a whole crowd of accounts sound like one
+        // person. Replace it with a stable, specific speech style derived from
+        // this account's identity so newly created accounts stay distinct.
+        val personality = if (isGenericVoice(rawPersonality)) {
+            distinctiveFallbackVoice("$name|$username")
+        } else {
+            rawPersonality
+        }
         val isNews = obj.optBoolean("isNewsOutlet", false)
         return AutoAccountSpec(
             name = name,
@@ -279,6 +480,31 @@ class SocialAiService(
             isNewsOutlet = isNews
         )
     }
+
+    // --- Voice & comment diversity ------------------------------------------------
+
+    /**
+     * Problems this guards against:
+     *  - New accounts arriving with interchangeable "friendly local" personalities.
+     *  - One commenter's format bleeding into every comment below it in a batch.
+     *
+     * The prompt rules below demand distinct voices; the helpers are the
+     * deterministic backstop. A style card is stable for a given account, so an
+     * account keeps the same speech pattern across posts and sessions.
+     */
+    private fun voiceDescriptor(c: AiCharacterEntity): String {
+        val base = c.personalityPrompt.trim()
+            .ifBlank { "Authentic local voice in this universe." }
+        // Never rewrite a user-authored personality; only fill in vague
+        // model-generated ones.
+        if (c.isUserCreated || !isGenericVoice(base)) return base
+        return "$base Natural speech style: ${derivedVoiceStyle(c.id + c.username)}."
+    }
+
+    private fun commentVarietyDirective(commentCount: Int, hasExisting: Boolean = false): String =
+        commentDiversityBlock(commentCount, hasExisting)
+
+    private fun newAccountVoiceDirective(): String = newAccountVoiceBlock()
 
     private fun parseCommentDraft(
         item: JSONObject,
@@ -348,7 +574,7 @@ class SocialAiService(
                 appendLine("USER-MADE / MAIN CAST (aim for 6 to 12 comments on their posts):")
                 mainCast.forEach { c ->
                     val tag = if (c.isUserCreated) "USER-CREATED" else "Starter Cast"
-                    appendLine("- [$tag] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${c.personalityPrompt}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}")
+                    appendLine("- [$tag] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}")
                 }
             } else {
                 appendLine("USER-MADE / MAIN CAST: (None yet)")
@@ -356,7 +582,7 @@ class SocialAiService(
             if (newsOutlets.isNotEmpty()) {
                 appendLine("NEWS ACCOUNTS (post realistic universe & timeline news; aim for 6 to 12 comments):")
                 newsOutlets.forEach { c ->
-                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\"")
+                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"")
                 }
             } else {
                 appendLine("NEWS ACCOUNTS: (None yet — create a realistic news outlet with newAccount + isNewsOutlet=true!)")
@@ -364,7 +590,7 @@ class SocialAiService(
             if (autoRegulars.isNotEmpty()) {
                 appendLine("RECURRING COMMUNITY ACCOUNTS (auto-generated locals; aim for 2 to 5 comments on their posts):")
                 autoRegulars.forEach { c ->
-                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${c.personalityPrompt}\"")
+                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"")
                 }
             }
         }.trimEnd()
@@ -390,14 +616,17 @@ class SocialAiService(
             - LENGTH LIMITS (strict — always follow; shorter is better):
               * Each post `textContent`: **2 to 4 SHORT sentences** (aim for 2-3; NEVER more than 4) — even news posts are a brief dispatch, not a full article with extra scenes, quotes, or background.
               * Each comment `textContent`: **1 to 2 SHORT sentences** (aim for 1; NEVER more than 2) — a quick reaction, not a paragraph.
+            - POST VOICE DIVERSITY (strict): every post must sound unmistakably like its author's own voice — different rhythm, vocabulary, punctuation, and emoji habits. Never reuse another account's post template, opener, or sentence shape. MEMORY IS CONTEXT, NOT A STYLE TEMPLATE: do not copy phrasing or formatting from LONG-TERM MEMORY.
             - COMMENT COUNTS PER POST (IMPORTANT — follow closely):
               * If the post author is USER-MADE / MAIN CAST or a NEWS ACCOUNT -> include **6 to 12** distinct, natural comments in `comments`.
               * If the post author is an AUTO-GENERATED COMMUNITY ACCOUNT -> include **2 to 5** distinct, natural comments in `comments`.
               * Mix commenters across Main Cast, Recurring Community accounts, and brand-new auto-generated universe commenters (`newAccount` with `isNewsOutlet = false`).
+            ${commentVarietyDirective(commentCount = 12)}
+            ${newAccountVoiceDirective()}
             - Keep posts and comments authentic and grounded in the universe—never robotic or meta.
             - ACCOUNT MENTIONS (@handle): Accounts can naturally `@mention` other accounts from EXISTING ACCOUNTS (including USER-CREATED characters, Starter Cast, News Outlets, Community Regulars) or the active user (`@${userProfile.username}`) using their exact `@username` handle!
               * Posts can shout out, call out, question, or quote another `@username` (and news outlets can cite or `@mention` relevant accounts involved in a story).
-              * Comments can `@mention` the post author, `@mention` another commenter on the same post to reply to them, or tag another `@username` from the cast. Use mentions organically where social banter makes sense.
+              * Comments can `@mention` the post author, `@mention` another commenter on the same post to reply to them, or tag another `@username` from the cast. Use mentions organically where social banter makes sense, but do not put the same @mention at the start of every comment.
             - Set visualSuitabilityScore (0-100): high (70-95) for visual scenes or news events with clear imagery; low (10-35) for pure text opinions.
             - Whenever visualSuitabilityScore >= 40, provide a vivid photoScenePrompt grounded in the UNIVERSE DESCRIPTION.
         """.trimIndent()
@@ -416,6 +645,9 @@ class SocialAiService(
         val postsArr = root.getJSONArray("posts")
         val validIds = eligibleCharacters.map { it.id }.toSet()
         val results = mutableListOf<GeneratedPostDraft>()
+        // Cross-post guard: one pulse should not repeat the same comment format
+        // on every post either.
+        val usedCommentTexts = mutableListOf<String>()
 
         for (i in 0 until postsArr.length()) {
             val item = postsArr.getJSONObject(i)
@@ -462,6 +694,14 @@ class SocialAiService(
                     }
                 }
             }
+            // Drop echo comments (same wording/opening/template as a neighbor or
+            // an earlier post in this pulse) before they ever reach the feed.
+            val distinctComments = filterDistinctComments(
+                drafts = parsedComments,
+                existingTexts = usedCommentTexts,
+                maxComments = 12
+            )
+            usedCommentTexts += distinctComments.map { it.textContent }
 
             results.add(
                 GeneratedPostDraft(
@@ -471,7 +711,7 @@ class SocialAiService(
                     trendingTag = tag,
                     shouldGeneratePhoto = triggerPhoto,
                     photoScenePrompt = if (triggerPhoto) scene else null,
-                    initialComments = parsedComments
+                    initialComments = distinctComments
                 )
             )
         }
@@ -505,7 +745,7 @@ class SocialAiService(
                     c.isAutoGenerated -> "Community Regular"
                     else -> "Starter Cast"
                 }
-                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${c.personalityPrompt}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
             }
         }
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
@@ -519,7 +759,7 @@ class SocialAiService(
         val existingBlock = if (existingCommentTexts.isEmpty()) {
             ""
         } else {
-            "\nALREADY POSTED COMMENTS (do NOT repeat these; add fresh distinct voices):\n" +
+            "\nALREADY POSTED COMMENTS (these show the echo pattern to avoid — do NOT repeat their wording, opener, punctuation, emoji, or sentence shape; add clearly different voices):\n" +
                 existingCommentTexts.joinToString("\n") { "- \"$it\"" }
         }
 
@@ -558,9 +798,11 @@ class SocialAiService(
             
             Generate between $minComments and $maxComments authentic, distinct comments from accounts who fit the UNIVERSE DESCRIPTION, plus a realistic like count (10 to 90).
             - LENGTH LIMIT (strict): each comment `textContent` is **1 to 2 SHORT sentences** (aim for 1; never more than 2) — a quick reaction, not a paragraph.
+            ${commentVarietyDirective(commentCount = maxComments, hasExisting = existingCommentTexts.isNotEmpty())}
+            ${newAccountVoiceDirective()}
             - IMPORTANT: Whenever a USER-CREATED account comments or reacts, match their tone directly to their `relationshipWithUser` title and `-100..+100` score (warm/supportive if positive, skeptical/guarded near 0 or conflicted titles like "Disliked Friend", sharp/hostile if negative).
-            - ACCOUNT-TO-ACCOUNT MENTIONS: Commenters may naturally `@mention` the post author (`@$postAuthorHandle`), other commenters in ALREADY POSTED COMMENTS, each other, or other accounts from EXISTING ACCOUNTS using their exact `@username` handle (e.g., agreeing, teasing, calling someone in, or replying directly to another commenter).
-            - Mix existing accounts (using exact characterId) AND brand-new auto-generated universe accounts (set characterId to null and populate newAccount with isNewsOutlet=false).
+            - ACCOUNT-TO-ACCOUNT MENTIONS: Commenters may naturally `@mention` the post author (`@$postAuthorHandle`), other commenters in ALREADY POSTED COMMENTS, each other, or other accounts from EXISTING ACCOUNTS using their exact `@username` handle (e.g., agreeing, teasing, calling someone in, or replying directly to another commenter). Do not have most comments open with the same @mention.
+            - Mix existing accounts (using exact characterId) AND brand-new auto-generated universe accounts (set characterId to null and populate newAccount with isNewsOutlet=false). MEMORY IS CONTEXT, NOT A STYLE TEMPLATE: never copy phrasing or formatting from LONG-TERM MEMORY or ALREADY POSTED COMMENTS.
             - Also populate `resultSummary` (1-2 SHORT sentences describing how the feed responded), `impactSummary` (1-2 SHORT sentences on the impact on the user's standing/timeline mood, under 240 chars).
             - For `relationshipImpacts`: ONLY include accounts from USER-CREATED ACCOUNTS above that were genuinely impacted by this post (including any USER-CREATED account `@mentioned` by the player; empty array if none exist or none were impacted). Provide `characterId`, `scoreDelta` (-25 to +25), a fresh random `newTitle` (e.g. "Disliked Friend", "Loyal Cheerleader", "Annoyed Rival"), `sentiment`, and `thought` (1-2 SHORT sentences).
         """.trimIndent()
@@ -589,6 +831,11 @@ class SocialAiService(
                 comments.add(it)
             }
         }
+        val distinctComments = filterDistinctComments(
+            drafts = comments,
+            existingTexts = existingCommentTexts,
+            maxComments = maxComments
+        )
         val resultSummary = limitSentences(
             root.optString("resultSummary", ""),
             MAX_SUMMARY_SENTENCES,
@@ -602,7 +849,7 @@ class SocialAiService(
         val impacts = parseRelationshipImpacts(root.optJSONArray("relationshipImpacts"), userCreatedIds)
         return GeneratedReactionBatch(
             extraLikes = extraLikes,
-            comments = comments.take(maxComments),
+            comments = distinctComments,
             resultSummary = resultSummary,
             impactSummary = impactSummary,
             relationshipImpacts = impacts
@@ -786,7 +1033,7 @@ class SocialAiService(
                 c.isAutoGenerated -> "Community"
                 else -> "Starter Cast"
             }
-            "- [$role] id=\"${c.id}\", ${c.name} (@${c.username}): ${c.personalityPrompt.take(120)}${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+            "- [$role] id=\"${c.id}\", ${c.name} (@${c.username}): ${voiceDescriptor(c).take(140)}${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
         }.ifBlank { "(Invent universe-native accounts reacting)" }
 
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
@@ -908,7 +1155,7 @@ class SocialAiService(
                     c.isAutoGenerated -> "Community Regular"
                     else -> "Starter Cast"
                 }
-                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", voice=\"${c.personalityPrompt}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+                "- [$kind] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", voice=\"${voiceDescriptor(c)}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
             }
         }
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
@@ -970,6 +1217,8 @@ class SocialAiService(
             Generate 1 or 2 natural follow-up replies grounded in the UNIVERSE DESCRIPTION (either from the `@mentioned` account above, the original poster if eligible, another existing account via characterId, or a brand-new auto-generated universe commenter via newAccount with isNewsOutlet=false).
             - If the player `@mentioned` a specific account in their reply, strongly prioritize having that mentioned account reply directly (and they can `@${userProfile.username}` back!).
             - Accounts may also naturally `@mention` `@${userProfile.username}`, the post author, other commenters in the thread, or other existing accounts by `@username` handle.
+            ${commentVarietyDirective(commentCount = 2, hasExisting = existingComments.isNotEmpty())}
+            ${newAccountVoiceDirective()}
             - Match any USER-CREATED character's reply tone directly to their `relationshipWithUser` title and `-100..+100` score, and respect character/player backstory, abilities, and appearance from `backgroundDescription`.
             - In `relationshipImpacts`, include any USER-CREATED account whose relationship shifted because of the user's comment or `@mention` (with `scoreDelta` -20..+20, a fresh random `newTitle`, `sentiment`, and `thought` in 1-2 SHORT sentences), or empty array if none shifted.
             - LENGTH LIMIT (strict): each reply `textContent` is **1 to 2 SHORT sentences** (aim for 1; never more than 2) — a quick conversational reaction, not a paragraph.
@@ -993,11 +1242,16 @@ class SocialAiService(
                 replies.add(it)
             }
         }
+        val distinctReplies = filterDistinctComments(
+            drafts = replies,
+            existingTexts = existingComments.map { it.textContent },
+            maxComments = 2
+        )
         val impacts = parseRelationshipImpacts(
             root.optJSONArray("relationshipImpacts"),
             userCreatedList.map { it.id }.toSet()
         )
-        return ThreadReplyResult(replies = replies, relationshipImpacts = impacts)
+        return ThreadReplyResult(replies = distinctReplies, relationshipImpacts = impacts)
     }
 
     suspend fun generateRelationshipTitleForType(
@@ -1011,7 +1265,7 @@ class SocialAiService(
             Generate a punchy, memorable 2 to 4 word random relationship title for ${character.name} (@${character.username}) toward ${userProfile.name} (@${userProfile.username}).
             Universe: $universe
             Character bio: ${character.bio}
-            Character personality: ${character.personalityPrompt}
+            Character personality: ${voiceDescriptor(character)}
             ${if (character.loreDescription.isNotBlank()) "Character background description: ${character.loreDescription}" else ""}
             ${if (userProfile.loreDescription.isNotBlank()) "Player background description: ${userProfile.loreDescription}" else ""}
             Current relationship bar: $signedScore / 100 (previous title: "${character.relationshipTitle}")
@@ -1074,7 +1328,7 @@ class SocialAiService(
             
             You are ${character.name} (@${character.username}), living in the universe above and chatting in a private social media DM.
             Your bio: "${character.bio}"
-            Your personality & voice: ${character.personalityPrompt}
+            Your personality & voice: ${voiceDescriptor(character)}
             ${if (character.loreDescription.isNotBlank()) "Your factual background description (origin, abilities, appearance): \"${character.loreDescription}\"" else ""}
             
             You are chatting with ${userProfile.name} (@${userProfile.username}).
@@ -1134,7 +1388,7 @@ class SocialAiService(
                 c.isAutoGenerated -> "Community Regular"
                 else -> "Starter Cast"
             }
-            "- [$kind] id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), bio=\"${c.bio}\", voice=\"${c.personalityPrompt}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+            "- [$kind] id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), bio=\"${c.bio}\", voice=\"${voiceDescriptor(c)}\"${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
         }
 
         val prompt = """

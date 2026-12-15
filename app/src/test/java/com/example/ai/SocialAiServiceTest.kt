@@ -166,4 +166,95 @@ class SocialAiServiceTest {
             )
         )
     }
+
+    @Test
+    fun `generic auto-account voices are detected and replaced with stable specific styles`() {
+        assertTrue(isGenericVoice(""))
+        assertTrue(isGenericVoice("Friendly, casual neighborhood regular."))
+        assertTrue(isGenericVoice("Short, witty local replies."))
+        assertTrue(isGenericVoice("Authentic local voice in this universe."))
+        assertFalse(
+            isGenericVoice(
+                "Dry, clipped bike courier. One-liners and deadpan observations, no emoji."
+            )
+        )
+
+        val first = distinctiveFallbackVoice("auto_123|someone")
+        val second = distinctiveFallbackVoice("auto_123|someone")
+        assertEquals(first, second)
+        assertFalse(isGenericVoice(first))
+
+        val styles = (1..10)
+            .map { distinctiveFallbackVoice("auto_$it|user$it") }
+            .toSet()
+        assertTrue("Expected more than one style, got $styles", styles.size > 1)
+    }
+
+    @Test
+    fun `comment echo formats are detected`() {
+        // Same opener.
+        assertTrue(commentsTooSimilar("The lighting is unreal.", "The lighting is perfect."))
+        // Same bookends and length.
+        assertTrue(commentsTooSimilar("The lighting is unreal.", "The framing is unreal."))
+        // Same emoji + same opener, similar length.
+        assertTrue(commentsTooSimilar("Honestly this is wild 😂", "Honestly same energy 😂"))
+        // Same wording.
+        assertTrue(commentsTooSimilar("wait the market is open??", "Wait, the market is open??"))
+
+        // Genuinely different voices survive.
+        assertFalse(commentsTooSimilar("The lighting is unreal.", "My sourdough finally rose."))
+        assertFalse(commentsTooSimilar("Wait, is the market open Friday?", "I'll bring the good camera."))
+        assertFalse(commentsTooSimilar("lol this is chaos", "Sourcing permits downtown is a nightmare."))
+    }
+
+    @Test
+    fun `filterDistinctComments drops echoes against existing and rejected drafts`() {
+        val drafts = listOf(
+            draft("The lighting is unreal."),
+            draft("The lighting is perfect."),
+            draft("My sourdough finally rose."),
+            draft("Wait, is the market open Friday?")
+        )
+
+        val kept = filterDistinctComments(
+            drafts = drafts,
+            existingTexts = listOf("The colors are unreal."),
+            maxComments = 10
+        )
+
+        assertEquals(
+            listOf("My sourdough finally rose.", "Wait, is the market open Friday?"),
+            kept.map { it.textContent }
+        )
+    }
+
+    @Test
+    fun `filterDistinctComments respects the comment cap`() {
+        val drafts = listOf(
+            draft("The lighting is unreal."),
+            draft("My sourdough finally rose."),
+            draft("Wait, is the market open Friday?")
+        )
+
+        val kept = filterDistinctComments(drafts, maxComments = 2)
+
+        assertEquals(2, kept.size)
+        assertEquals("The lighting is unreal.", kept[0].textContent)
+        assertEquals("My sourdough finally rose.", kept[1].textContent)
+    }
+
+    @Test
+    fun `comment diversity block includes one distinct structure per requested comment`() {
+        val block = commentDiversityBlock(commentCount = 6)
+
+        assertTrue(block.contains("COMMENT DIVERSITY"))
+        assertEquals(6, Regex("""^\s*\d+\. """, RegexOption.MULTILINE).findAll(block).count())
+        assertTrue(block.contains("reply directly to an earlier commenter"))
+    }
+
+    private fun draft(text: String) = GeneratedCommentDraft(
+        characterId = "char_test",
+        autoAccount = null,
+        textContent = text
+    )
 }
