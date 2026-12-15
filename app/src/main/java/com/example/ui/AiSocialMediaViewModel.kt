@@ -340,6 +340,31 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     private var bannerAutoHideJob: Job? = null
 
+    // --- Backup & restore state ------------------------------------------------
+    // These MUST be declared before the init block below (like every other
+    // state flow in this class). viewModelScope is Dispatchers.Main.immediate,
+    // so the internalBackupsRevision collector launched in init runs inline
+    // during construction on the main thread, and a StateFlow collector
+    // receives the current value before any suspension. When these flows were
+    // declared after init (added with the backup manager in "add backup
+    // menu"), that first emission called refreshInternalBackupInfo() while
+    // _internalBackups was still null — an NPE that crashed every cold start.
+    private val _backupStatusMessage = MutableStateFlow<String?>(null)
+    val backupStatusMessage = _backupStatusMessage.asStateFlow()
+
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy = _isBackupBusy.asStateFlow()
+
+    private val _pendingBackupRestore = MutableStateFlow<PendingBackupRestore?>(null)
+    val pendingBackupRestore = _pendingBackupRestore.asStateFlow()
+
+    private val _internalBackupInfo = MutableStateFlow<InternalBackupInfo?>(null)
+    val internalBackupInfo = _internalBackupInfo.asStateFlow()
+
+    /** Every on-device backup, newest first (Settings backup manager). */
+    private val _internalBackups = MutableStateFlow<List<InternalBackupInfo>>(emptyList())
+    val internalBackups = _internalBackups.asStateFlow()
+
     private fun HistoryEntryEntity.toDisplay(): HistoryEntryDisplay = HistoryEntryDisplay(
         entity = this,
         options = HistoryJsonCodec.decodeOptions(optionsJson),
@@ -757,22 +782,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     // --- Backup & restore -----------------------------------------------------
-
-    private val _backupStatusMessage = MutableStateFlow<String?>(null)
-    val backupStatusMessage = _backupStatusMessage.asStateFlow()
-
-    private val _isBackupBusy = MutableStateFlow(false)
-    val isBackupBusy = _isBackupBusy.asStateFlow()
-
-    private val _pendingBackupRestore = MutableStateFlow<PendingBackupRestore?>(null)
-    val pendingBackupRestore = _pendingBackupRestore.asStateFlow()
-
-    private val _internalBackupInfo = MutableStateFlow<InternalBackupInfo?>(null)
-    val internalBackupInfo = _internalBackupInfo.asStateFlow()
-
-    /** Every on-device backup, newest first (Settings backup manager). */
-    private val _internalBackups = MutableStateFlow<List<InternalBackupInfo>>(emptyList())
-    val internalBackups = _internalBackups.asStateFlow()
+    // (State flows are declared above init; see the note there.)
 
     private fun refreshInternalBackupInfo() {
         val backups = repository.listInternalBackups()
