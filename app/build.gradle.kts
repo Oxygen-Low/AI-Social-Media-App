@@ -84,6 +84,38 @@ android {
   }
 }
 
+// Robolectric does not ship its instrumented Android runtime: on first use
+// MavenArtifactFetcher downloads android-all-instrumented from
+// repo1.maven.org into ~/.m2. Locally that is invisible (already cached), but
+// in CI/network-restricted environments the download fails and every
+// Robolectric test class dies at classMethod with an HttpURLConnection
+// IOException — even though Gradle resolved all declared dependencies fine.
+// So resolve the exact jar Robolectric wants through Gradle, copy it into a
+// local directory (below), and run Robolectric offline against it (flat layout:
+// android-all-instrumented-<version>.jar, see LocalDependencyResolver).
+//
+// This version must match BOTH the robolectric version in
+// gradle/libs.versions.toml and the @Config(sdk = ...) used by the Robolectric
+// tests (currently sdk 36 -> "16-robolectric-13921718-i7" for Robolectric
+// 4.16.1). Bump all three together; Robolectric fails fast naming the missing
+// file if they drift.
+val robolectricAndroidAllVersion = "16-robolectric-13921718-i7"
+val robolectricAndroidAll = configurations.detachedConfiguration(
+  dependencies.create("org.robolectric:android-all-instrumented:$robolectricAndroidAllVersion")
+)
+// NOT the project build dir: DefaultNativeRuntimeLoader turns the dependency
+// file URL back into a path without decoding %20, so any space in the path
+// (this repo lives in "AI Social Media App") makes it look for a literal
+// "AI%20Social%20Media%20App" folder and the native runtime fails to load.
+// The Gradle user home is space-free on typical dev/CI machines (and a
+// versioned subdir keeps concurrent checkouts/versions from colliding).
+val robolectricDepsDir =
+  File(gradle.gradleUserHomeDir, "robolectric-deps/$robolectricAndroidAllVersion")
+val copyRobolectricAndroidAll by tasks.registering(Copy::class) {
+  from(robolectricAndroidAll)
+  into(robolectricDepsDir)
+}
+
 // Robolectric extracts a large native runtime under java.io.tmpdir; keep
 // unit-test temp files inside the project build dir instead of the system
 // temp drive (which can be small/full on dev machines).
@@ -91,6 +123,9 @@ tasks.withType<org.gradle.api.tasks.testing.Test> {
   val robolectricTmpDir =
     layout.buildDirectory.dir("robolectric-tmp").get().asFile.apply { mkdirs() }
   systemProperty("java.io.tmpdir", robolectricTmpDir.absolutePath)
+  dependsOn(copyRobolectricAndroidAll)
+  systemProperty("robolectric.offline", "true")
+  systemProperty("robolectric.dependency.dir", robolectricDepsDir.absolutePath)
 }
 
 // Export Room schemas to app/schemas/ so database migrations can be written
