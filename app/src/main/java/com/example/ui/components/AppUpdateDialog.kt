@@ -4,12 +4,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -17,6 +17,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.update.AvailableUpdate
+import com.example.update.UpdateVersionCommits
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Update lifecycle dialog for GitHub-release updates:
@@ -98,13 +102,13 @@ private fun UpdatePromptDialog(
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text("AI Social Media ${update.versionName} is available.")
-                val body = bodyText ?: update.notes
-                if (!body.isNullOrBlank()) {
+                if (!bodyText.isNullOrBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = body,
-                        modifier = Modifier.heightIn(max = 220.dp)
-                    )
+                    Text(bodyText)
+                }
+                if (update.commitsByVersion.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    UpdateCommitsList(update.commitsByVersion)
                 }
             }
         },
@@ -127,3 +131,39 @@ private fun UpdatePromptDialog(
         modifier = modifier.testTag("update_prompt_dialog")
     )
 }
+
+/**
+ * The commits shipped since the user's version, separated by version. Only
+ * each commit's name and date are shown. Groups arrive newest-first from
+ * [com.example.update.AppUpdateRepository] and are rendered in that order.
+ */
+@Composable
+private fun UpdateCommitsList(groups: List<UpdateVersionCommits>) {
+    Column(modifier = Modifier.testTag("update_commits")) {
+        groups.forEachIndexed { index, group ->
+            if (index > 0) {
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+            Text(
+                text = "Version ${group.versionName}",
+                style = MaterialTheme.typography.titleSmall
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            group.commits.forEach { commit ->
+                val date = formatCommitDate(commit.dateEpochMs)
+                Text(
+                    text = if (date != null) {
+                        "• ${commit.subject} — $date"
+                    } else {
+                        "• ${commit.subject}"
+                    }
+                )
+            }
+        }
+    }
+}
+
+private fun formatCommitDate(epochMs: Long?): String? =
+    epochMs?.let {
+        SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(it))
+    }

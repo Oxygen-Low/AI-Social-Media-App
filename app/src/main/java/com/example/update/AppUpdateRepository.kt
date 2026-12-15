@@ -7,14 +7,20 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Data for a newer AI Social Media build published as a GitHub Release.
@@ -32,7 +38,42 @@ data class AvailableUpdate(
     val apkUrl: String,
     val apkName: String,
     val sha256: String? = null,
-    val notes: String? = null
+    /**
+     * Commits shipped since the running app's version, grouped by the version
+     * that introduced them (newest version first, newest commit first within
+     * each group, at most [AppUpdateRepository.MAX_UPDATE_COMMITS] commits in
+     * total). Empty when GitHub could not supply the list; the update is still
+     * offered without a changelog in that case.
+     */
+    val commitsByVersion: List<UpdateVersionCommits> = emptyList()
+)
+
+/**
+ * One commit in an update's changelog: its subject line (first line of the
+ * commit message — the commit's "name") and its committer date. Nothing else
+ * about the commit is shown to the user.
+ */
+data class UpdateCommit(
+    val subject: String,
+    val dateEpochMs: Long? = null
+)
+
+/**
+ * The shown commits that shipped in a single version. One version may contain
+ * many commits when several were pushed together, and a version whose tag
+ * points at the same commit as its predecessor has no group at all.
+ */
+data class UpdateVersionCommits(
+    val versionName: String,
+    val tag: String,
+    val commits: List<UpdateCommit>
+)
+
+/** Minimal stable-release info needed to segment commits by version. */
+data class ReleaseRef(
+    val tag: String,
+    val versionName: String,
+    val publishedAt: String? = null
 )
 
 /**
@@ -47,8 +88,18 @@ data class AvailableUpdate(
 object AppUpdateRepository {
 
     const val GITHUB_REPO = "Oxygen-Low/AI-Social-Media-App"
+
+    /** Max commits shown in the update dialog, counting every version shown. */
+    const val MAX_UPDATE_COMMITS = 8
+
     private const val LATEST_RELEASE_API =
         "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+    private const val RELEASES_API =
+        "https://api.github.com/repos/$GITHUB_REPO/releases"
+    private const val COMPARE_API =
+        "https://api.github.com/repos/$GITHUB_REPO/compare"
+    private const val COMMITS_API =
+        "https://api.github.com/repos/$GITHUB_REPO/commits"
     private const val UPDATE_JSON_ASSET = "update.json"
     private const val USER_AGENT = "AI-Social-Media-Android/${BuildConfig.VERSION_NAME}"
     private const val CONNECT_TIMEOUT_MS = 15_000
@@ -61,6 +112,11 @@ object AppUpdateRepository {
      * versionCode + APK URL + SHA-256). If a release has no update.json, it
      * falls back to comparing the release tag's version name against
      * [BuildConfig.VERSION_NAME].
+     *
+     * A returned update also carries the commits shipped since the running
+     * app's version (see [AvailableUpdate.commitsByVersion]), grouped by the
+     * version each belongs to. Loading that list is best-effort: any failure
+     * leaves it empty rather than failing the update check itself.
      *
      * @throws IOException on network / HTTP failures (e.g. no releases yet -> 404),
      * so a manual check can tell the user what went wrong. Callers doing a
@@ -102,8 +158,7 @@ object AppUpdateRepository {
                     apkUrl = apkUrl,
                     apkName = sanitizeApkName(info.optString("apkName"), apkUrl),
                     sha256 = info.optString("sha256").trim().takeIf { it.isNotBlank() },
-                    notes = info.optString("notes").trim().takeIf { it.isNotBlank() }
-                        ?: latest.optString("body").trim().takeIf { it.isNotBlank() }
+                    commitsByVersion = loadCommitsByVersionSafely(BuildConfig.VERSION_NAME)
                 )
             }
             return@withContext null
@@ -134,9 +189,58 @@ object AppUpdateRepository {
             tag = tag,
             apkUrl = apkUrl,
             apkName = apkName,
-            notes = latest.optString("body").trim().takeIf { it.isNotBlank() }
+            commitsByVersion = loadCommitsByVersionSafely(BuildConfig.VERSION_NAME)
         )
     }
+
+    /**
+     * Loads the changelog for an update from the running app's version:
+     * lists stable releases, then walks newest-first comparing each release
+     * tag against its predecessor, so commits pushed together under one
+     * version stay grouped under that version. Stops once
+     * [MAX_UPDATE_COMMITS] commits are collected, so a user many versions
+     * behind costs only a few extra requests. Any failure (offline,
+     * rate-limited, a tag since deleted, ...) yields an empty list: the
+     * changelog must never block the update itself.
+     */
+    private fun loadCommitsByVersionSafely(
+        currentVersionName: String
+    ): List<UpdateVersionCommits> =
+        try {
+            val releases = parseReleaseRefs(httpGetText("$RELEASES_API?per_page=100"))
+            buildVersionCommits(releases, currentVersionName) { baseTag, headTag ->
+                fetchVersionSegmentCommits(baseTag, headTag)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            emptyList()
+        }
+
+    /**
+     * Commits in `baseTag..headTag`, oldest first. With no previous tag (the
+     * first release ever) there is nothing to compare against, so the commits
+     * reachable from the tag are listed instead (the API returns those
+     * newest-first, hence the reversal).
+     */
+    private fun fetchVersionSegmentCommits(
+        baseTag: String?,
+        headTag: String
+    ): List<UpdateCommit> =
+        if (baseTag == null) {
+            parseCommitList(
+                httpGetText("$COMMITS_API?sha=${urlEncode(headTag)}&per_page=100")
+            ).reversed()
+        } else {
+            parseCompareCommits(
+                httpGetText(
+                    "$COMPARE_API/${urlEncode(baseTag)}...${urlEncode(headTag)}"
+                )
+            )
+        }
+
+    private fun urlEncode(value: String): String =
+        URLEncoder.encode(value, Charsets.UTF_8.name())
 
     private fun assetUrlFromJson(info: JSONObject): String =
         info.optString("downloadUrl").trim().ifBlank { info.optString("url").trim() }
@@ -255,6 +359,146 @@ object AppUpdateRepository {
             bNum != null -> 1
             else -> a.compareTo(b)
         }
+    }
+
+    /** A commit's name: the first line of its message, trimmed. */
+    fun commitSubject(message: String): String =
+        message.lineSequence().firstOrNull()?.trim().orEmpty()
+
+    /**
+     * Parses a GitHub ISO-8601 commit date ("2026-12-15T13:06:25Z", with an
+     * offset, or with fractional seconds) to epoch millis, or null when the
+     * value is blank or unparseable. SimpleDateFormat rather than java.time:
+     * minSdk is 24 and java.time needs API 26+.
+     */
+    fun parseCommitDate(isoDate: String?): Long? {
+        val text = isoDate?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "yyyy-MM-dd'T'HH:mm:ssXX",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        )
+        for (pattern in patterns) {
+            try {
+                val format = SimpleDateFormat(pattern, Locale.US).apply {
+                    isLenient = false
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }
+                format.parse(text)?.let { return it.time }
+            } catch (e: Exception) {
+                // Not this pattern; try the next one.
+            }
+        }
+        return null
+    }
+
+    /**
+     * Parses a `GET /releases` response into stable releases only (drafts and
+     * prereleases excluded), in the order returned. Blank tags are skipped.
+     */
+    fun parseReleaseRefs(jsonText: String): List<ReleaseRef> {
+        val releases = JSONArray(jsonText)
+        val refs = mutableListOf<ReleaseRef>()
+        for (i in 0 until releases.length()) {
+            val release = releases.optJSONObject(i) ?: continue
+            if (release.optBoolean("draft") || release.optBoolean("prerelease")) continue
+            val tag = release.optString("tag_name").trim()
+            if (tag.isBlank()) continue
+            refs += ReleaseRef(
+                tag = tag,
+                versionName = tag.removePrefix("v"),
+                publishedAt = release.optString("published_at").trim()
+                    .ifBlank { release.optString("created_at").trim() }
+                    .takeIf { it.isNotBlank() }
+            )
+        }
+        return refs
+    }
+
+    /**
+     * Parses a compare response (`GET /compare/base...head`) into its commits,
+     * in the order returned (oldest first).
+     */
+    fun parseCompareCommits(jsonText: String): List<UpdateCommit> {
+        val commits = JSONObject(jsonText).optJSONArray("commits") ?: return emptyList()
+        return parseCommitEntries(commits)
+    }
+
+    /**
+     * Parses a commit-list response (`GET /commits`) into its commits, in the
+     * order returned (newest first).
+     */
+    fun parseCommitList(jsonText: String): List<UpdateCommit> =
+        parseCommitEntries(JSONArray(jsonText))
+
+    private fun parseCommitEntries(commits: JSONArray): List<UpdateCommit> {
+        val result = mutableListOf<UpdateCommit>()
+        for (i in 0 until commits.length()) {
+            val entry = commits.optJSONObject(i) ?: continue
+            val commit = entry.optJSONObject("commit") ?: continue
+            val subject = commitSubject(commit.optString("message"))
+            if (subject.isBlank()) continue
+            val dateText = commit.optJSONObject("committer")
+                ?.optString("date")?.trim()?.takeIf { it.isNotBlank() }
+                ?: commit.optJSONObject("author")?.optString("date")
+            result += UpdateCommit(subject = subject, dateEpochMs = parseCommitDate(dateText))
+        }
+        return result
+    }
+
+    /**
+     * Groups the commits shipped after [currentVersionName] by version.
+     *
+     * [releases] is every stable release in any order; [fetchSegment] returns
+     * one version's commits oldest-first for `baseTag..headTag`, where
+     * `baseTag` is the previous release's tag (null for the first release —
+     * several commits pushed together form one such segment, i.e. one
+     * version). Versions are returned newest-first with newest commits
+     * first, capped at [maxCommits] commits in total: walking newest-first
+     * means the cap drops the oldest commits of the oldest shown version,
+     * and versions contribute nothing once the cap is reached (they are not
+     * even fetched). Versions with no commits (e.g. two tags on one commit)
+     * are skipped.
+     */
+    fun buildVersionCommits(
+        releases: List<ReleaseRef>,
+        currentVersionName: String,
+        maxCommits: Int = MAX_UPDATE_COMMITS,
+        fetchSegment: (baseTag: String?, headTag: String) -> List<UpdateCommit>
+    ): List<UpdateVersionCommits> {
+        if (maxCommits <= 0) return emptyList()
+        val sorted = releases
+            .filter { it.tag.isNotBlank() && it.versionName.isNotBlank() }
+            .distinctBy { it.tag }
+            .sortedWith { a, b ->
+                val byVersion = compareVersionNames(a.versionName, b.versionName)
+                when {
+                    byVersion != 0 -> byVersion
+                    a.publishedAt != b.publishedAt ->
+                        (a.publishedAt.orEmpty()).compareTo(b.publishedAt.orEmpty())
+                    else -> a.tag.compareTo(b.tag)
+                }
+            }
+        val sinceCurrent = sorted.withIndex()
+            .filter { compareVersionNames(it.value.versionName, currentVersionName) > 0 }
+
+        var remaining = maxCommits
+        val groups = mutableListOf<UpdateVersionCommits>()
+        for ((index, release) in sinceCurrent.asReversed()) {
+            if (remaining <= 0) break
+            val baseTag = sorted.getOrNull(index - 1)?.tag
+            val segment = fetchSegment(baseTag, release.tag)
+            if (segment.isEmpty()) continue
+            val shown = segment.asReversed().take(remaining)
+            groups += UpdateVersionCommits(
+                versionName = release.versionName,
+                tag = release.tag,
+                commits = shown
+            )
+            remaining -= shown.size
+        }
+        return groups
     }
 
     fun sanitizeApkName(rawName: String, fallbackUrl: String): String {

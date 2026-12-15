@@ -128,6 +128,16 @@ notes after publishing.
 - **Global Settings → App Updates → Check for Updates** runs the same check
   manually and reports failures (offline, no releases yet) instead of
   staying silent.
+- When an update is offered, the prompt lists the commits shipped since the
+  installed version — newest first, at most 8 — grouped under the version
+  that introduced them, showing only each commit's subject line and date.
+  Several commits pushed together form one version (one group), and a
+  version whose tag points at the same commit as its predecessor contributes
+  no group. The list is rebuilt at check time from the release tags
+  (`GET /releases`, then `GET /compare/<previous tag>...<tag>` per version,
+  walking newest-first until 8 commits are found), so it also covers
+  releases published before this existed. If that lookup fails the update is
+  still offered, just without the commit list.
 - **Download** fetches the APK into the app cache, verifies the SHA-256
   from `update.json`, then **Install** opens the system installer
   (via FileProvider). On Android 8+ the user may first be sent to
