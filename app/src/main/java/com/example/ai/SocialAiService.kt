@@ -1554,11 +1554,15 @@ class SocialAiService(
         memory: AiMemory,
         triggerContext: String
     ): ProactiveDmDraft {
-        if (candidates.isEmpty()) {
-            throw IllegalStateException("No eligible accounts are available to send a proactive DM.")
+        // Only custom accounts may start a DM, whoever the caller is:
+        // starter cast, auto-generated regulars, and news outlets are
+        // never offered as proactive senders.
+        val eligibleCandidates = candidates.filter { it.isUserCreated && !it.isNewsAccount }
+        if (eligibleCandidates.isEmpty()) {
+            throw IllegalStateException("No custom accounts are available to send a proactive DM.")
         }
         val universe = formatUniverseBlock(userProfile.universeDescription)
-        val shuffledCandidates = candidates.shuffled().take(10)
+        val shuffledCandidates = eligibleCandidates.shuffled().take(10)
         val memoryBlock = memory.renderForProactiveDm(
             candidates = shuffledCandidates,
             budget = AiMemoryBudget.STANDARD

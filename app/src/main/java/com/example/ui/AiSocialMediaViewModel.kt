@@ -1347,7 +1347,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                         )
                     }
                 } else {
-                    _proactiveDmError.value = "Create a custom character or cast account first to receive proactive DMs."
+                    _proactiveDmError.value = "Create a custom character first to receive proactive DMs."
                 }
             } catch (e: CancellationException) {
                 throw e

@@ -297,7 +297,7 @@ fun GlobalSettingsScreen(
 
                             SettingsSwitchRow(
                                 title = "Proactive Account DMs",
-                                subtitle = "Accounts randomly message you first based on relationships, bios, descriptions, and recent actions",
+                                subtitle = "Custom accounts randomly message you first based on relationships, bios, descriptions, and recent actions",
                                 checked = settings.proactiveDmsEnabled,
                                 testTag = "toggle_proactive_dms",
                                 onCheckedChange = onToggleProactiveDms
