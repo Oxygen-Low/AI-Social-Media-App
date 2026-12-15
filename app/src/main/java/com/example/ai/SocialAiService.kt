@@ -110,6 +110,106 @@ internal fun stripD20References(text: String): String {
         .trim()
 }
 
+private val MENTION_HANDLE_REGEX = Regex("(?<=^|\\s|[(\\[\"'])@([a-zA-Z0-9._]+)")
+
+private fun allowedMentionHandles(
+    characters: List<AiCharacterEntity>,
+    allowedHandles: Set<String>
+): Set<String> {
+    return (characters.filter { it.isUserCreated }.map { it.username } + allowedHandles)
+        .map { it.trim().removePrefix("@").lowercase() }
+        .filter { it.isNotEmpty() }
+        .toSet()
+}
+
+private fun nonCustomMentionNames(characters: List<AiCharacterEntity>): List<String> {
+    val customNames = characters
+        .filter { it.isUserCreated }
+        .map { it.name.trim().lowercase() }
+        .toSet()
+    return characters
+        .filter { !it.isUserCreated }
+        .map { it.name.trim() }
+        .filter { it.isNotEmpty() && it.lowercase() !in customNames }
+        .distinctBy { it.lowercase() }
+        .sortedByDescending { it.length }
+}
+
+private fun mentionNamePattern(name: String): Regex =
+    Regex("""(?i)\b${Regex.escape(name)}\b""")
+
+/**
+ * Generated post/event prose must never mention non-custom accounts (starter
+ * cast, auto-generated locals, news outlets) by @handle or full name. Custom
+ * accounts and the extra [allowedHandles] (the player) may be mentioned.
+ * Handles use an allowlist, so handles invented by the model are stripped too;
+ * names come from [characters], so callers should pass every known account.
+ */
+internal fun containsNonCustomMention(
+    text: String,
+    characters: List<AiCharacterEntity>,
+    allowedHandles: Set<String> = emptySet()
+): Boolean {
+    if (text.isBlank()) return false
+    val allowed = allowedMentionHandles(characters, allowedHandles)
+    val hasDisallowedHandle = MENTION_HANDLE_REGEX.findAll(text).any { match ->
+        val core = match.groupValues[1].trimEnd('.')
+        core.isNotEmpty() && core.lowercase() !in allowed
+    }
+    if (hasDisallowedHandle) return true
+    return nonCustomMentionNames(characters).any { mentionNamePattern(it).containsMatchIn(text) }
+}
+
+internal fun stripNonCustomMentions(
+    text: String,
+    characters: List<AiCharacterEntity>,
+    allowedHandles: Set<String> = emptySet(),
+    dropMentionSentences: Boolean = false
+): String {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return ""
+    val allowed = allowedMentionHandles(characters, allowedHandles)
+
+    var cleaned = trimmed
+    if (dropMentionSentences) {
+        val sentences = splitSentences(cleaned)
+        val kept = sentences.filter { !containsNonCustomMention(it, characters, allowedHandles) }
+        if (kept.isNotEmpty() && kept.size < sentences.size) {
+            cleaned = kept.joinToString(" ")
+        }
+    }
+
+    cleaned = MENTION_HANDLE_REGEX.replace(cleaned) { match ->
+        val raw = match.groupValues[1]
+        val core = raw.trimEnd('.')
+        if (core.isNotEmpty() && core.lowercase() in allowed) {
+            match.value
+        } else {
+            // Keep trailing sentence punctuation captured with the handle.
+            raw.substring(core.length)
+        }
+    }
+    nonCustomMentionNames(characters).forEach { name ->
+        cleaned = mentionNamePattern(name).replace(cleaned, "")
+    }
+
+    val repeatedArticle = Regex(
+        """\b(the|a|an)\s+(?:the|a|an)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    while (repeatedArticle.containsMatchIn(cleaned)) {
+        cleaned = repeatedArticle.replace(cleaned) { it.groupValues[1] }
+    }
+    return cleaned
+        .replace(Regex("""\(\s*\)"""), "")
+        .replace(Regex("""\[\s*]"""), "")
+        .replace(Regex("""\s{2,}"""), " ")
+        .replace(Regex("""\s+([.,;!?])"""), "$1")
+        .trim()
+        .trimStart(',', ';', ':')
+        .trim()
+}
+
 internal const val MAX_POST_SENTENCES = 4
 internal const val MAX_POST_CHARS = 320
 internal const val MAX_COMMENT_SENTENCES = 2
@@ -550,7 +650,7 @@ class SocialAiService(
     }
 
     private fun extractMentionHandles(text: String): List<String> {
-        return Regex("(?<=^|\\s|[(\\[\"'])@([a-zA-Z0-9._]+)")
+        return MENTION_HANDLE_REGEX
             .findAll(text)
             .map { it.groupValues[1] }
             .distinctBy { it.lowercase() }
@@ -624,9 +724,9 @@ class SocialAiService(
             ${commentVarietyDirective(commentCount = 12)}
             ${newAccountVoiceDirective()}
             - Keep posts and comments authentic and grounded in the universe—never robotic or meta.
-            - ACCOUNT MENTIONS (@handle): Accounts can naturally `@mention` other accounts from EXISTING ACCOUNTS (including USER-CREATED characters, Starter Cast, News Outlets, Community Regulars) or the active user (`@${userProfile.username}`) using their exact `@username` handle!
-              * Posts can shout out, call out, question, or quote another `@username` (and news outlets can cite or `@mention` relevant accounts involved in a story).
-              * Comments can `@mention` the post author, `@mention` another commenter on the same post to reply to them, or tag another `@username` from the cast. Use mentions organically where social banter makes sense, but do not put the same @mention at the start of every comment.
+            - ACCOUNT MENTIONS (@handle) IN POSTS: In POST text, accounts may only `@mention` USER-CREATED accounts or the active user (`@${userProfile.username}`) using their exact `@username` handle — NEVER `@mention` or name a Starter Cast, News, or Community account in post text, even when such an account authored the post. (Any account above may still AUTHOR posts and COMMENTS; this restriction is only about mentions inside post text.)
+              * Posts can shout out, call out, question, or quote only a USER-CREATED account or the active user by `@username`.
+              * Comments are unrestricted: comments can `@mention` the post author, `@mention` another commenter on the same post to reply to them, or tag another `@username` from EXISTING ACCOUNTS. Use comment mentions organically where social banter makes sense, but do not put the same @mention at the start of every comment.
             - Set visualSuitabilityScore (0-100): high (70-95) for visual scenes or news events with clear imagery; low (10-35) for pure text opinions.
             - Whenever visualSuitabilityScore >= 40, provide a vivid photoScenePrompt grounded in the UNIVERSE DESCRIPTION.
         """.trimIndent()
@@ -657,10 +757,14 @@ class SocialAiService(
             val resolvedId = rawId ?: if (autoSpec == null) eligibleCharacters.getOrNull(i % eligibleCharacters.size.coerceAtLeast(1))?.id else null
             if (resolvedId == null && autoSpec == null) continue
 
-            val text = limitSentences(
-                item.optString("textContent", ""),
-                MAX_POST_SENTENCES,
-                MAX_POST_CHARS
+            val text = stripNonCustomMentions(
+                limitSentences(
+                    item.optString("textContent", ""),
+                    MAX_POST_SENTENCES,
+                    MAX_POST_CHARS
+                ),
+                eligibleCharacters,
+                allowedHandles = setOf(userProfile.username)
             )
             if (text.isBlank()) continue
 
@@ -803,7 +907,7 @@ class SocialAiService(
             - IMPORTANT: Whenever a USER-CREATED account comments or reacts, match their tone directly to their `relationshipWithUser` title and `-100..+100` score (warm/supportive if positive, skeptical/guarded near 0 or conflicted titles like "Disliked Friend", sharp/hostile if negative).
             - ACCOUNT-TO-ACCOUNT MENTIONS: Commenters may naturally `@mention` the post author (`@$postAuthorHandle`), other commenters in ALREADY POSTED COMMENTS, each other, or other accounts from EXISTING ACCOUNTS using their exact `@username` handle (e.g., agreeing, teasing, calling someone in, or replying directly to another commenter). Do not have most comments open with the same @mention.
             - Mix existing accounts (using exact characterId) AND brand-new auto-generated universe accounts (set characterId to null and populate newAccount with isNewsOutlet=false). MEMORY IS CONTEXT, NOT A STYLE TEMPLATE: never copy phrasing or formatting from LONG-TERM MEMORY or ALREADY POSTED COMMENTS.
-            - Also populate `resultSummary` (1-2 SHORT sentences describing how the feed responded), `impactSummary` (1-2 SHORT sentences on the impact on the user's standing/timeline mood, under 240 chars).
+            - Also populate `resultSummary` (1-2 SHORT sentences describing how the feed responded), `impactSummary` (1-2 SHORT sentences on the impact on the user's standing/timeline mood, under 240 chars). In `resultSummary`, `impactSummary`, and relationship `thought`/`newTitle` fields, NEVER `@mention` or name a Starter Cast, News, or Community account (comments themselves are unrestricted).
             - For `relationshipImpacts`: ONLY include accounts from USER-CREATED ACCOUNTS above that were genuinely impacted by this post (including any USER-CREATED account `@mentioned` by the player; empty array if none exist or none were impacted). Provide `characterId`, `scoreDelta` (-25 to +25), a fresh random `newTitle` (e.g. "Disliked Friend", "Loyal Cheerleader", "Annoyed Rival"), `sentiment`, and `thought` (1-2 SHORT sentences).
         """.trimIndent()
 
@@ -836,17 +940,39 @@ class SocialAiService(
             existingTexts = existingCommentTexts,
             maxComments = maxComments
         )
-        val resultSummary = limitSentences(
-            root.optString("resultSummary", ""),
-            MAX_SUMMARY_SENTENCES,
-            MAX_SUMMARY_CHARS
+        val resultSummary = stripNonCustomMentions(
+            limitSentences(
+                root.optString("resultSummary", ""),
+                MAX_SUMMARY_SENTENCES,
+                MAX_SUMMARY_CHARS
+            ),
+            eligibleCharacters,
+            allowedHandles = setOf(userProfile.username)
         )
-        val impactSummary = limitSentences(
-            root.optString("impactSummary", ""),
-            MAX_SUMMARY_SENTENCES,
-            MAX_SUMMARY_CHARS
+        val impactSummary = stripNonCustomMentions(
+            limitSentences(
+                root.optString("impactSummary", ""),
+                MAX_SUMMARY_SENTENCES,
+                MAX_SUMMARY_CHARS
+            ),
+            eligibleCharacters,
+            allowedHandles = setOf(userProfile.username)
         )
         val impacts = parseRelationshipImpacts(root.optJSONArray("relationshipImpacts"), userCreatedIds)
+            .map { impact ->
+                impact.copy(
+                    thought = stripNonCustomMentions(
+                        impact.thought,
+                        eligibleCharacters,
+                        allowedHandles = setOf(userProfile.username)
+                    ),
+                    newTitle = stripNonCustomMentions(
+                        impact.newTitle,
+                        eligibleCharacters,
+                        allowedHandles = setOf(userProfile.username)
+                    )
+                )
+            }
         return GeneratedReactionBatch(
             extraLikes = extraLikes,
             comments = distinctComments,
@@ -898,14 +1024,9 @@ class SocialAiService(
     ): RandomEventDraft {
         val universe = formatUniverseBlock(userProfile.universeDescription)
         val memoryBlock = memory.renderPublic(AiMemoryBudget.DEEP)
-        val accountList = eligibleCharacters.take(16).joinToString("\n") { c ->
-            val role = when {
-                c.isNewsAccount -> "News"
-                c.isAutoGenerated -> "Community"
-                else -> "Main Cast"
-            }
-            "- [$role] ${c.name} (@${c.username}): ${c.bio}${loreDescriptor(c.loreDescription)}"
-        }.ifBlank { "(New universe—invent lively locals)" }
+        val accountList = eligibleCharacters.filter { it.isUserCreated }.take(16).joinToString("\n") { c ->
+            "- [USER-CREATED] ${c.name} (@${c.username}): ${c.bio}${loreDescriptor(c.loreDescription)}"
+        }.ifBlank { "(No custom accounts yet — center the event on the active user, the universe, and named places/groups rather than specific accounts)" }
 
         val prompt = """
             Generate a fresh, unexpected random social/world EVENT for the user inside this universe.
@@ -925,6 +1046,7 @@ class SocialAiService(
               * `title`: one short phrase.
               * `description`: **3 to 5 sentences total** (aim for 4; NEVER more than 5) — vivid but tight: the setup, what just changed / the twist, and why it matters now. No extra backstory paragraphs or scene-setting padding.
               * `involvedNote`: at most 1 short sentence naming who or what is involved (or empty if none).
+            - Only name or `@mention` USER-CREATED accounts or the active user in `title`, `description`, `involvedNote`, and `options` — NEVER name or `@mention` a Starter Cast, News, or Community account.
             - Continue established storylines where it feels natural, and escalate consequences of past player choices instead of ignoring them.
             - Provide **exactly 3** distinct `options` representing meaningfully different ways ${userProfile.name} can respond. Each option: `title` one short phrase; `description` **1 to 3 SHORT sentences** (aim for 1-2) saying what the player does and its immediate hook — do NOT narrate the outcome (that comes after they choose); `toneHint` a word or two.
             - Keep everything tight, vivid, and grounded in the universe. Brevity is strict: when in doubt, cut a sentence rather than add one.
@@ -941,27 +1063,50 @@ class SocialAiService(
         }
 
         val root = JSONObject(jsonText)
-        val title = root.optString("title", "Unexpected Twist").trim().ifBlank { "Unexpected Twist" }
-        val description = limitSentences(
-            root.optString("description", ""),
-            MAX_EVENT_DESCRIPTION_SENTENCES,
-            MAX_EVENT_DESCRIPTION_CHARS
+        val allowedHandles = setOf(userProfile.username)
+        val title = stripNonCustomMentions(
+            root.optString("title", "Unexpected Twist").trim().ifBlank { "Unexpected Twist" },
+            eligibleCharacters,
+            allowedHandles = allowedHandles
+        ).ifBlank { "Unexpected Twist" }
+        val description = stripNonCustomMentions(
+            limitSentences(
+                root.optString("description", ""),
+                MAX_EVENT_DESCRIPTION_SENTENCES,
+                MAX_EVENT_DESCRIPTION_CHARS
+            ),
+            eligibleCharacters,
+            allowedHandles = allowedHandles,
+            dropMentionSentences = true
         )
-        val involvedNote = limitSentences(
+        val rawInvolvedNote = limitSentences(
             root.optString("involvedNote", "").trim().takeIf { it != "null" }.orEmpty(),
             MAX_SUMMARY_SENTENCES,
             MAX_EVENT_NOTE_CHARS
         )
+        val involvedNote = if (containsNonCustomMention(rawInvolvedNote, eligibleCharacters, allowedHandles)) {
+            ""
+        } else {
+            rawInvolvedNote
+        }
         val optionsArr = root.optJSONArray("options")
         val options = mutableListOf<EventOptionSpec>()
         if (optionsArr != null) {
             for (i in 0 until optionsArr.length()) {
                 val obj = optionsArr.optJSONObject(i) ?: continue
-                val optTitle = obj.optString("title", "").trim()
-                val optDesc = limitSentences(
-                    obj.optString("description", ""),
-                    MAX_EVENT_OPTION_SENTENCES,
-                    MAX_EVENT_OPTION_CHARS
+                val optTitle = stripNonCustomMentions(
+                    obj.optString("title", "").trim(),
+                    eligibleCharacters,
+                    allowedHandles = allowedHandles
+                )
+                val optDesc = stripNonCustomMentions(
+                    limitSentences(
+                        obj.optString("description", ""),
+                        MAX_EVENT_OPTION_SENTENCES,
+                        MAX_EVENT_OPTION_CHARS
+                    ),
+                    eligibleCharacters,
+                    allowedHandles = allowedHandles
                 )
                 val tone = obj.optString("toneHint", "").trim().takeIf { it != "null" }.orEmpty()
                 if (optTitle.isNotBlank()) {
@@ -1026,15 +1171,9 @@ class SocialAiService(
             """.trimIndent()
         }
 
-        val accountSummary = eligibleCharacters.take(16).joinToString("\n") { c ->
-            val role = when {
-                c.isUserCreated -> "USER-CREATED"
-                c.isNewsAccount -> "News"
-                c.isAutoGenerated -> "Community"
-                else -> "Starter Cast"
-            }
-            "- [$role] id=\"${c.id}\", ${c.name} (@${c.username}): ${voiceDescriptor(c).take(140)}${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
-        }.ifBlank { "(Invent universe-native accounts reacting)" }
+        val accountSummary = eligibleCharacters.filter { it.isUserCreated }.take(16).joinToString("\n") { c ->
+            "- [USER-CREATED] id=\"${c.id}\", ${c.name} (@${c.username}): ${voiceDescriptor(c).take(140)}${loreDescriptor(c.loreDescription)}${relationshipDescriptor(c)}"
+        }.ifBlank { "(No custom accounts yet — center the outcome on the active user and the universe)" }
 
         val userCreatedList = eligibleCharacters.filter { it.isUserCreated }
         val userCreatedSummary = if (userCreatedList.isEmpty()) {
@@ -1076,7 +1215,7 @@ class SocialAiService(
             $regenHint
             
             Return:
-            - `resultDescription`: 2-3 SHORT, vivid sentences detailing how the choice played out (never more than 3; reflecting existing relationship titles/scores of user-created characters where involved, and optionally referencing/tagging relevant accounts by `@username`).
+            - `resultDescription`: 2-3 SHORT, vivid sentences detailing how the choice played out (never more than 3; reflecting existing relationship titles/scores of user-created characters where involved, and optionally referencing/tagging only USER-CREATED accounts or the active user by `@username` — NEVER name or `@mention` a Starter Cast, News, or Community account in any output field).
             - `impactSummary`: 1-2 SHORT sentences describing the lasting social/universe impact (reputation, cast dynamics, buzz).
             - `shortPopupSummary`: Under 260 characters and at most 2 short sentences, capturing the gist of the result & impact for a top notification banner.
             - `relationshipImpacts`: ONLY include USER-CREATED accounts from the tracking list above who were genuinely impacted by this event (empty array if none exist or none were impacted). Provide exact `characterId`, `scoreDelta` (-35 to +35), a fresh random `newTitle` reflecting the updated relationship (e.g. "Disliked Friend", "Shaken Ally", "Sworn Rival", "Ride-or-Die"), `sentiment`, and `thought` (1-2 SHORT sentences).
@@ -1093,28 +1232,51 @@ class SocialAiService(
         }
 
         val root = JSONObject(jsonText)
-        val resultDescription = limitSentences(
-            stripD20References(root.optString("resultDescription", "")),
-            MAX_EVENT_RESULT_SENTENCES,
-            MAX_EVENT_RESULT_CHARS
+        val allowedHandles = setOf(userProfile.username)
+        val resultDescription = stripNonCustomMentions(
+            limitSentences(
+                stripD20References(root.optString("resultDescription", "")),
+                MAX_EVENT_RESULT_SENTENCES,
+                MAX_EVENT_RESULT_CHARS
+            ),
+            eligibleCharacters,
+            allowedHandles = allowedHandles,
+            dropMentionSentences = true
         ).ifBlank { "Your decision sent a ripple across the timeline as the community reacted." }
-        val impactSummary = limitSentences(
-            stripD20References(root.optString("impactSummary", "")),
-            MAX_SUMMARY_SENTENCES,
-            MAX_SUMMARY_CHARS
+        val impactSummary = stripNonCustomMentions(
+            limitSentences(
+                stripD20References(root.optString("impactSummary", "")),
+                MAX_SUMMARY_SENTENCES,
+                MAX_SUMMARY_CHARS
+            ),
+            eligibleCharacters,
+            allowedHandles = allowedHandles,
+            dropMentionSentences = true
         ).ifBlank { "The community took notice of how ${chosenOption.title} unfolded." }
-        val shortPopup = limitSentences(
-            stripD20References(root.optString("shortPopupSummary", ""))
-                .ifBlank { resultDescription },
-            MAX_SUMMARY_SENTENCES,
-            MAX_POPUP_SUMMARY_CHARS
+        val shortPopup = stripNonCustomMentions(
+            limitSentences(
+                stripD20References(root.optString("shortPopupSummary", ""))
+                    .ifBlank { resultDescription },
+                MAX_SUMMARY_SENTENCES,
+                MAX_POPUP_SUMMARY_CHARS
+            ),
+            eligibleCharacters,
+            allowedHandles = allowedHandles
         )
         val userCreatedIds = userCreatedList.map { it.id }.toSet()
         val impacts = parseRelationshipImpacts(root.optJSONArray("relationshipImpacts"), userCreatedIds)
             .map { impact ->
                 impact.copy(
-                    thought = stripD20References(impact.thought),
-                    newTitle = stripD20References(impact.newTitle)
+                    thought = stripNonCustomMentions(
+                        stripD20References(impact.thought),
+                        eligibleCharacters,
+                        allowedHandles = allowedHandles
+                    ),
+                    newTitle = stripNonCustomMentions(
+                        stripD20References(impact.newTitle),
+                        eligibleCharacters,
+                        allowedHandles = allowedHandles
+                    )
                 )
             }
 

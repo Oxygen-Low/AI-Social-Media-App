@@ -9,6 +9,7 @@ import com.example.ai.AiMemorySnapshot
 import com.example.ai.AutoAccountSpec
 import com.example.ai.RelationshipImpact
 import com.example.ai.SocialAiService
+import com.example.ai.stripNonCustomMentions
 import com.example.data.local.AccountThought
 import com.example.data.local.AiCharacterEntity
 import com.example.data.local.DEFAULT_UNIVERSE_DESCRIPTION
@@ -1043,6 +1044,34 @@ class AiSocialMediaRepository(
                 }
             }
             commentsPerPost[postId] = postComments
+        }
+
+        // Second pass: accounts invented while resolving this batch (including
+        // non-retained ones only persisted to the DB) were unknown when the
+        // service scrubbed post text, so scrub again against the full cast.
+        // Comments are exempt and keep their text.
+        val allCharactersAfterPulse = dao.getAllCharactersOnce()
+        val blankPostIds = mutableSetOf<String>()
+        for (index in createdPosts.indices) {
+            val post = createdPosts[index]
+            val cleanedText = stripNonCustomMentions(
+                post.textContent,
+                allCharactersAfterPulse,
+                allowedHandles = setOf(user.username)
+            )
+            if (cleanedText.isBlank()) {
+                blankPostIds += post.id
+            } else if (cleanedText != post.textContent) {
+                createdPosts[index] = post.copy(textContent = cleanedText)
+            }
+        }
+        if (blankPostIds.isNotEmpty()) {
+            createdPosts.removeAll { it.id in blankPostIds }
+            createdComments.removeAll { it.postId in blankPostIds }
+            blankPostIds.forEach { postId ->
+                commentsPerPost.remove(postId)
+                postAuthors.remove(postId)
+            }
         }
 
         if (createdPosts.isNotEmpty()) {
