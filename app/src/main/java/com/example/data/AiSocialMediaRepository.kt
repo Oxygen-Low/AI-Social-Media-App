@@ -1630,13 +1630,16 @@ class AiSocialMediaRepository(
             // Fill the rest of the same day even if the reactions request
             // failed, so publishing never leaves a one-post day behind.
             try {
-                generateDayFeed(
+                val addedPosts = generateDayFeed(
                     targetDay = newDay,
                     user = user,
                     eligiblePool = eligiblePool,
                     memory = loadAiMemory(),
                     photoGenMode = settings.photoGenMode
                 )
+                if (addedPosts == 0 && generationError == null) {
+                    generationError = "The day's feed came back empty. Try Pulse again."
+                }
             } catch (e: CancellationException) {
                 setGenerationProgress(null)
                 throw e
