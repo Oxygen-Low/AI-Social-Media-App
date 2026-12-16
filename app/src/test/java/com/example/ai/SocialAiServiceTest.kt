@@ -410,6 +410,60 @@ class SocialAiServiceTest {
         )
     }
 
+    @Test
+    fun `post suggestion parser cleans dashes strips non-custom mentions and drops duplicates`() {
+        val characters = listOf(
+            account("Casey Rivers", "casey.custom", isUserCreated = true),
+            account("Maya Chen", "maya.atelier")
+        )
+        val raw = """
+            {"suggestions":[
+                "Morning at the pier — the light is unreal.",
+                "Morning at the pier, the light is unreal.",
+                "Thanks @maya.atelier and @casey.custom for the help!",
+                "Trying @alex.player's recipe tonight.",
+                "What should I try at the night market?"
+            ]}
+        """.trimIndent()
+
+        val three = parsePostSuggestionTexts(raw, characters, allowedHandles = setOf("alex.player"))
+
+        assertEquals(
+            listOf(
+                "Morning at the pier, the light is unreal.",
+                "Thanks and @casey.custom for the help!",
+                "Trying @alex.player's recipe tonight."
+            ),
+            three
+        )
+        val all = parsePostSuggestionTexts(
+            raw,
+            characters,
+            allowedHandles = setOf("alex.player"),
+            maxCount = 10
+        )
+        assertEquals(4, all.size)
+        assertEquals("What should I try at the night market?", all.last())
+    }
+
+    @Test
+    fun `post suggestion parser clamps long text and tolerates malformed responses`() {
+        val longText = "word ".repeat(120).trim()
+        val raw = org.json.JSONObject().put(
+            "suggestions",
+            org.json.JSONArray().put(longText).put("").put("null")
+        ).toString()
+
+        val result = parsePostSuggestionTexts(raw, emptyList())
+
+        assertEquals(1, result.size)
+        assertTrue(result.single().length <= MAX_POST_CHARS)
+        assertTrue(result.single().endsWith("…"))
+        assertTrue(parsePostSuggestionTexts("not json", emptyList()).isEmpty())
+        assertTrue(parsePostSuggestionTexts("""{"suggestions":[]}""", emptyList()).isEmpty())
+        assertTrue(parsePostSuggestionTexts("", emptyList()).isEmpty())
+    }
+
     private fun account(
         name: String,
         username: String,
