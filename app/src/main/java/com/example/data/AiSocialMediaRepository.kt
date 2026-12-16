@@ -121,6 +121,7 @@ class AiSocialMediaRepository(
      * race a rename/delete with a stale slot row.
      */
     private val slotSaveMutex = Mutex()
+    private val postSuggestionsMutex = Mutex()
 
     // --- Simulation days -----------------------------------------------------
     // A "day" is one top-level generation action: a feed Pulse batch, a user
@@ -1238,38 +1239,46 @@ class AiSocialMediaRepository(
      * each day. [forceRegenerate] bypasses the cache and replaces all three.
      */
     suspend fun getOrGeneratePostSuggestions(forceRegenerate: Boolean = false): List<String> {
-        val slotId = preferences.activeSlotId.first().orEmpty()
-        val dayIndex = dao.getCurrentDayOnce()
-        val calendarDay = currentCalendarDay()
-        val cached = cachedPostSuggestionsFor(slotId, dayIndex, calendarDay)
-        if (!forceRegenerate && cached != null) return cached
+        return postSuggestionsMutex.withLock {
+            val slotId = preferences.activeSlotId.first().orEmpty()
+            val dayIndex = dao.getCurrentDayOnce()
+            val calendarDay = currentCalendarDay()
+            val cached = cachedPostSuggestionsFor(slotId, dayIndex, calendarDay)
+            if (!forceRegenerate && cached != null) return@withLock cached
 
-        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
-        val characters = dao.getAllCharactersOnce()
-        val stored = preferences.postSuggestions.first()
-        val previous = stored?.takeIf { it.slotId == slotId }?.suggestions.orEmpty()
-        val suggestions = aiService.generatePostSuggestions(
-            userProfile = user,
-            characters = characters,
-            memory = loadAiMemory(),
-            dayIndex = dayIndex,
-            previousSuggestions = previous
-        ).map { it.trim() }.filter { it.isNotBlank() }.distinct()
-        if (suggestions.size < POST_SUGGESTION_COUNT) {
-            throw IllegalStateException(
-                "Couldn't generate $POST_SUGGESTION_COUNT post suggestions. Try again."
-            )
-        }
-        val chosen = suggestions.take(POST_SUGGESTION_COUNT)
-        preferences.setPostSuggestions(
-            StoredPostSuggestions(
-                slotId = slotId,
+            val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+            val characters = dao.getAllCharactersOnce()
+            val stored = preferences.postSuggestions.first()
+            // Only regeneration needs to steer away from the options already
+            // on screen; a new day should freely reference new canon.
+            val previous = if (forceRegenerate) {
+                stored?.takeIf { it.slotId == slotId }?.suggestions.orEmpty()
+            } else {
+                emptyList()
+            }
+            val suggestions = aiService.generatePostSuggestions(
+                userProfile = user,
+                characters = characters,
+                memory = loadAiMemory(),
                 dayIndex = dayIndex,
-                calendarDay = calendarDay,
-                suggestions = chosen
+                previousSuggestions = previous
+            ).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            if (suggestions.size < POST_SUGGESTION_COUNT) {
+                throw IllegalStateException(
+                    "Couldn't generate $POST_SUGGESTION_COUNT post suggestions. Try again."
+                )
+            }
+            val chosen = suggestions.take(POST_SUGGESTION_COUNT)
+            preferences.setPostSuggestions(
+                StoredPostSuggestions(
+                    slotId = slotId,
+                    dayIndex = dayIndex,
+                    calendarDay = calendarDay,
+                    suggestions = chosen
+                )
             )
-        )
-        return chosen
+            chosen
+        }
     }
 
     suspend fun simulateFeedPulse(): Int {
