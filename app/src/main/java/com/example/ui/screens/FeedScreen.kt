@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,6 +74,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,6 +84,7 @@ import com.example.data.local.AiCharacterEntity
 import com.example.data.local.GenerationProgress
 import com.example.data.local.UserProfileEntity
 import com.example.ui.AiTaskState
+import com.example.ui.PostSuggestionsUiState
 import com.example.ui.PostWithDetails
 import com.example.ui.components.DayHeader
 import com.example.ui.components.GenerationProgressCard
@@ -105,6 +108,7 @@ fun FeedScreen(
     activeSlotTitle: String?,
     feedTaskState: AiTaskState,
     composeTaskState: AiTaskState,
+    postSuggestionsState: PostSuggestionsUiState = PostSuggestionsUiState(),
     generationProgress: GenerationProgress? = null,
     imageQueuePositions: Map<String, Int> = emptyMap(),
     onSimulatePulse: () -> Unit,
@@ -124,6 +128,8 @@ fun FeedScreen(
     onRetryPostImage: (String) -> Unit,
     onDeletePost: (String) -> Unit,
     onPublishPost: (String, Uri?, String?, () -> Unit) -> Unit,
+    onEnsurePostSuggestions: () -> Unit = {},
+    onRegeneratePostSuggestions: () -> Unit = {},
     currentDay: Int = 1,
     hasOlderDays: Boolean = false,
     oldestLoadedDay: Int = 1,
@@ -643,7 +649,11 @@ fun FeedScreen(
         ComposePostSheet(
             userProfile = userProfile,
             characters = characters,
+            currentDay = currentDay,
             composeTaskState = composeTaskState,
+            postSuggestionsState = postSuggestionsState,
+            onEnsurePostSuggestions = onEnsurePostSuggestions,
+            onRegeneratePostSuggestions = onRegeneratePostSuggestions,
             onDismiss = { showComposeSheet = false },
             onPublish = { text, uri, tag ->
                 onPublishPost(text, uri, tag) {
@@ -670,7 +680,11 @@ fun FeedScreen(
 private fun ComposePostSheet(
     userProfile: UserProfileEntity?,
     characters: List<AiCharacterEntity>,
+    currentDay: Int,
     composeTaskState: AiTaskState,
+    postSuggestionsState: PostSuggestionsUiState,
+    onEnsurePostSuggestions: () -> Unit,
+    onRegeneratePostSuggestions: () -> Unit,
     onDismiss: () -> Unit,
     onPublish: (String, Uri?, String?) -> Unit
 ) {
@@ -679,6 +693,12 @@ private fun ComposePostSheet(
     }
     var topicTag by rememberSaveable { mutableStateOf("") }
     var pickedImageUri by remember { mutableStateOf<Uri?>(null) }
+
+    // Opening the composer lazily generates (or loads) today's three ideas;
+    // re-runs if the simulation day changes while the sheet stays open.
+    LaunchedEffect(currentDay) {
+        onEnsurePostSuggestions()
+    }
 
     val activeMentionToken = remember(postValue) {
         extractActiveMentionQuery(postValue)
@@ -829,6 +849,21 @@ private fun ComposePostSheet(
                 Text(if (pickedImageUri == null) "Add Photo" else "Change Photo")
             }
 
+            Spacer(modifier = Modifier.height(16.dp))
+
+            PostSuggestionsSection(
+                state = postSuggestionsState,
+                currentDay = currentDay,
+                enabled = !isSubmitting,
+                onSelectSuggestion = { suggestion ->
+                    postValue = TextFieldValue(
+                        text = suggestion,
+                        selection = TextRange(suggestion.length)
+                    )
+                },
+                onRegenerate = onRegeneratePostSuggestions
+            )
+
             if (isSubmitting) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
@@ -836,6 +871,139 @@ private fun ComposePostSheet(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PostSuggestionsSection(
+    state: PostSuggestionsUiState,
+    currentDay: Int,
+    enabled: Boolean,
+    onSelectSuggestion: (String) -> Unit,
+    onRegenerate: () -> Unit
+) {
+    val ext = LocalAiSocialMediaColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("compose_post_suggestions")
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Outlined.AutoAwesome,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Post suggestions",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Day $currentDay ideas. Tap one to use it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            TextButton(
+                onClick = onRegenerate,
+                enabled = enabled && !state.isLoading,
+                modifier = Modifier.testTag("compose_suggestions_regenerate_button")
+            ) {
+                if (state.isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Regenerate")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        when {
+            state.isLoading || (state.suggestions.isEmpty() && state.errorMessage == null) -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ext.subtleSurface)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("compose_suggestions_loading")
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Writing today's post ideas...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            state.errorMessage != null -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(ext.subtleSurface)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("compose_suggestions_error")
+                ) {
+                    Text(
+                        text = state.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    TextButton(
+                        onClick = onRegenerate,
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("compose_suggestions_retry_button")
+                    ) {
+                        Text("Try again")
+                    }
+                }
+            }
+            else -> {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.suggestions.forEachIndexed { index, suggestion ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = ext.subtleSurface,
+                            border = BorderStroke(1.dp, ext.cardBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = enabled) { onSelectSuggestion(suggestion) }
+                                .testTag("compose_suggestion_$index")
+                        ) {
+                            Text(
+                                text = suggestion,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
     }

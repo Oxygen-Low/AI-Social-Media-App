@@ -175,6 +175,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
     val selectedTag by viewModel.selectedTag.collectAsStateWithLifecycle()
     val feedTaskState by viewModel.feedTaskState.collectAsStateWithLifecycle()
     val composeTaskState by viewModel.composeTaskState.collectAsStateWithLifecycle()
+    val postSuggestionsState by viewModel.postSuggestionsState.collectAsStateWithLifecycle()
     val threadTaskState by viewModel.threadTaskState.collectAsStateWithLifecycle()
     val chatTaskState by viewModel.chatTaskState.collectAsStateWithLifecycle()
     val streamingDmText by viewModel.streamingDmText.collectAsStateWithLifecycle()
@@ -366,6 +367,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             activeSlotTitle = activeSlotTitle,
                             feedTaskState = feedTaskState,
                             composeTaskState = composeTaskState,
+                            postSuggestionsState = postSuggestionsState,
                             generationProgress = generationProgress,
                             imageQueuePositions = imageQueuePositions,
                             onSimulatePulse = { viewModel.simulateFeedPulse() },
@@ -391,6 +393,8 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             onPublishPost = { text, uri, tag, onDone ->
                                 viewModel.publishUserPost(text, uri, tag, onDone)
                             },
+                            onEnsurePostSuggestions = { viewModel.ensurePostSuggestions() },
+                            onRegeneratePostSuggestions = { viewModel.regeneratePostSuggestions() },
                             currentDay = currentDay,
                             hasOlderDays = hasOlderDays,
                             oldestLoadedDay = oldestLoadedDay,

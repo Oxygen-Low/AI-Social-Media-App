@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -77,6 +78,12 @@ data class PostWithDetails(
     val authorAvatarPath: String?,
     val authorBio: String,
     val comments: List<PostCommentEntity>
+)
+
+data class PostSuggestionsUiState(
+    val suggestions: List<String> = emptyList(),
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null
 )
 
 data class ConversationPreview(
@@ -373,6 +380,10 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     private val _composeTaskState = MutableStateFlow<AiTaskState>(AiTaskState.Idle)
     val composeTaskState: StateFlow<AiTaskState> = _composeTaskState.asStateFlow()
 
+    private val _postSuggestionsState = MutableStateFlow(PostSuggestionsUiState())
+    val postSuggestionsState: StateFlow<PostSuggestionsUiState> = _postSuggestionsState.asStateFlow()
+    private var postSuggestionsJob: Job? = null
+
     private val _threadTaskState = MutableStateFlow<AiTaskState>(AiTaskState.Idle)
     val threadTaskState: StateFlow<AiTaskState> = _threadTaskState.asStateFlow()
 
@@ -442,10 +453,11 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 portrait is AiTaskState.Loading
         },
         combine(
-            _eventModalState, _regeneratingHistoryId, _generatingTitleFor, _proactiveDmLoading
-        ) { event, regenerating, generatingTitle, proactive ->
+            _eventModalState, _regeneratingHistoryId, _generatingTitleFor, _proactiveDmLoading,
+            _postSuggestionsState
+        ) { event, regenerating, generatingTitle, proactive, suggestions ->
             event.isActivelyGenerating() || regenerating != null ||
-                generatingTitle != null || proactive
+                generatingTitle != null || proactive || suggestions.isLoading
         },
         combine(generationProgress, imageQueuePositions) { progress, queuedImages ->
             progress != null || queuedImages.isNotEmpty()
@@ -581,6 +593,18 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         // sleep can't stall in-flight requests or background image work.
         viewModelScope.launch {
             isGenerating.collect { generating -> setGenerationWakeLock(generating) }
+        }
+        // Daily post suggestions belong to one slot/day; drop the in-memory
+        // set (and any in-flight generation) when either changes so the next
+        // composer open auto-generates a fresh set.
+        viewModelScope.launch {
+            combine(repository.currentDay, repository.activeSlotId) { day, slot -> day to slot }
+                .distinctUntilChanged()
+                .collect {
+                    postSuggestionsJob?.cancel()
+                    postSuggestionsJob = null
+                    _postSuggestionsState.value = PostSuggestionsUiState()
+                }
         }
     }
 
@@ -1230,6 +1254,58 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     fun clearPortraitGenState() {
         _portraitGenState.value = AiTaskState.Idle
         _generatedPortraitPath.value = null
+    }
+
+    /**
+     * Called when the composer opens: shows today's cached suggestions when
+     * present, otherwise generates the daily set of three automatically.
+     */
+    fun ensurePostSuggestions() {
+        if (_postSuggestionsState.value.isLoading) return
+        postSuggestionsJob?.cancel()
+        postSuggestionsJob = viewModelScope.launch {
+            try {
+                val cached = repository.cachedPostSuggestions()
+                if (cached != null) {
+                    _postSuggestionsState.value = PostSuggestionsUiState(suggestions = cached)
+                    return@launch
+                }
+                _postSuggestionsState.value = PostSuggestionsUiState(isLoading = true)
+                val suggestions = repository.getOrGeneratePostSuggestions(forceRegenerate = false)
+                _postSuggestionsState.value = PostSuggestionsUiState(suggestions = suggestions)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Post suggestions generation failed", e)
+                _postSuggestionsState.value = PostSuggestionsUiState(
+                    errorMessage = e.localizedMessage ?: "Couldn't generate post suggestions."
+                )
+            }
+        }
+    }
+
+    /** Regenerate button: replaces all three options with a fresh set. */
+    fun regeneratePostSuggestions() {
+        if (_postSuggestionsState.value.isLoading) return
+        postSuggestionsJob?.cancel()
+        postSuggestionsJob = viewModelScope.launch {
+            _postSuggestionsState.value = _postSuggestionsState.value.copy(
+                isLoading = true,
+                errorMessage = null
+            )
+            try {
+                val suggestions = repository.getOrGeneratePostSuggestions(forceRegenerate = true)
+                _postSuggestionsState.value = PostSuggestionsUiState(suggestions = suggestions)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Post suggestions regeneration failed", e)
+                _postSuggestionsState.value = _postSuggestionsState.value.copy(
+                    isLoading = false,
+                    errorMessage = e.localizedMessage ?: "Couldn't regenerate post suggestions."
+                )
+            }
+        }
     }
 
     fun simulateFeedPulse() {

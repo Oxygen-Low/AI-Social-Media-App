@@ -7,6 +7,7 @@ import com.example.ai.AiMemory
 import com.example.ai.AiMemoryBudget
 import com.example.ai.AiMemorySnapshot
 import com.example.ai.AutoAccountSpec
+import com.example.ai.POST_SUGGESTION_COUNT
 import com.example.ai.RelationshipImpact
 import com.example.ai.SocialAiService
 import com.example.ai.softenDashes
@@ -33,6 +34,7 @@ import com.example.data.local.SaveSlotEntity
 import com.example.data.local.SeedInitializer
 import com.example.data.local.SlotSnapshotCodec
 import com.example.data.local.SocialPostEntity
+import com.example.data.local.StoredPostSuggestions
 import com.example.data.local.UserProfileEntity
 import com.example.data.local.WorkspaceSnapshot
 import com.example.ui.theme.AppThemeOption
@@ -483,6 +485,7 @@ class AiSocialMediaRepository(
             invalidateDayCache()
             // Backups predating simulation days decode every row as Day 1.
             backfillLegacyDayIndices()
+            preferences.clearPostSuggestions()
         }
     }
 
@@ -568,12 +571,21 @@ class AiSocialMediaRepository(
                 updatedAt = System.currentTimeMillis()
             )
         )
+        if (existing == null || existing.name != cleanName ||
+            existing.username != cleanHandle || existing.bio != cleanBio ||
+            existing.loreDescription != cleanLore
+        ) {
+            preferences.clearPostSuggestions()
+        }
         autosaveCurrentToActiveSlot()
     }
 
     suspend fun updateUniverseDescription(universeDescription: String) {
         val existing = dao.getUserProfileOnce()
         val cleanUniverse = universeDescription.trim().ifBlank { DEFAULT_UNIVERSE_DESCRIPTION }
+        if (existing?.universeDescription != cleanUniverse) {
+            preferences.clearPostSuggestions()
+        }
         val updatedUser = (existing ?: UserProfileEntity(
             id = 1,
             name = "Alex Rivera",
@@ -628,6 +640,7 @@ class AiSocialMediaRepository(
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         dao.upsertCharacter(entity)
+        preferences.clearPostSuggestions()
         autosaveCurrentToActiveSlot()
         return entity
     }
@@ -636,6 +649,7 @@ class AiSocialMediaRepository(
         dao.deletePostsByCharacter(characterId)
         dao.deleteMessagesForCharacter(characterId)
         dao.deleteCharacterById(characterId)
+        preferences.clearPostSuggestions()
         autosaveCurrentToActiveSlot()
     }
 
@@ -820,6 +834,7 @@ class AiSocialMediaRepository(
             invalidateDayCache()
             // Old-format slot snapshots carry no dayIndex (all Day 1).
             backfillLegacyDayIndices()
+            preferences.clearPostSuggestions()
             // Themes and preferences are global settings—never overwrite activeTheme on load.
             preferences.setActiveSlotId(slotId)
             slot
@@ -877,6 +892,7 @@ class AiSocialMediaRepository(
 
             dao.replaceWorkspace(snapshot)
             invalidateDayCache()
+            preferences.clearPostSuggestions()
             val now = System.currentTimeMillis()
             val updated = existing.copy(
                 title = title.trim().ifBlank { "Timeline ${existing.slotNumber}" },
@@ -978,6 +994,7 @@ class AiSocialMediaRepository(
             if (currentActive == slotId) {
                 val fallback = dao.getAllSaveSlotsOnce().firstOrNull { !it.isEmpty }?.id
                 preferences.setActiveSlotId(fallback)
+                preferences.clearPostSuggestions()
             }
         }
     }
@@ -1037,6 +1054,7 @@ class AiSocialMediaRepository(
             )
             dao.replaceWorkspace(snapshot)
             invalidateDayCache()
+            preferences.clearPostSuggestions()
 
             // Write the reset workspace into the active slot directly: the
             // autosave helper would try to take slotSaveMutex again. No
@@ -1183,6 +1201,75 @@ class AiSocialMediaRepository(
             val retiredIds = retiredNews.map { it.id }.toSet()
             eligiblePool.removeAll { it.id in retiredIds }
         }
+    }
+
+    // --- Daily post suggestions ----------------------------------------------
+    // Three AI-written post options for the composer, cached once per save
+    // slot + simulation day + calendar day so they auto-refresh every day and
+    // survive reopening the composer or restarting the app.
+
+    private fun currentCalendarDay(): Long = LocalDate.now().toEpochDay()
+
+    private suspend fun cachedPostSuggestionsFor(
+        slotId: String,
+        dayIndex: Int,
+        calendarDay: Long
+    ): List<String>? {
+        val stored = preferences.postSuggestions.first() ?: return null
+        if (stored.slotId != slotId || stored.dayIndex != dayIndex ||
+            stored.calendarDay != calendarDay
+        ) {
+            return null
+        }
+        val clean = stored.suggestions.map { it.trim() }.filter { it.isNotBlank() }
+        if (clean.size < POST_SUGGESTION_COUNT) return null
+        return clean.take(POST_SUGGESTION_COUNT)
+    }
+
+    /** Today's cached suggestions, or null when they need (re)generation. */
+    suspend fun cachedPostSuggestions(): List<String>? {
+        val slotId = preferences.activeSlotId.first().orEmpty()
+        val dayIndex = dao.getCurrentDayOnce()
+        return cachedPostSuggestionsFor(slotId, dayIndex, currentCalendarDay())
+    }
+
+    /**
+     * Returns today's three post suggestions, generating them on first use
+     * each day. [forceRegenerate] bypasses the cache and replaces all three.
+     */
+    suspend fun getOrGeneratePostSuggestions(forceRegenerate: Boolean = false): List<String> {
+        val slotId = preferences.activeSlotId.first().orEmpty()
+        val dayIndex = dao.getCurrentDayOnce()
+        val calendarDay = currentCalendarDay()
+        val cached = cachedPostSuggestionsFor(slotId, dayIndex, calendarDay)
+        if (!forceRegenerate && cached != null) return cached
+
+        val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
+        val characters = dao.getAllCharactersOnce()
+        val stored = preferences.postSuggestions.first()
+        val previous = stored?.takeIf { it.slotId == slotId }?.suggestions.orEmpty()
+        val suggestions = aiService.generatePostSuggestions(
+            userProfile = user,
+            characters = characters,
+            memory = loadAiMemory(),
+            dayIndex = dayIndex,
+            previousSuggestions = previous
+        ).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (suggestions.size < POST_SUGGESTION_COUNT) {
+            throw IllegalStateException(
+                "Couldn't generate $POST_SUGGESTION_COUNT post suggestions. Try again."
+            )
+        }
+        val chosen = suggestions.take(POST_SUGGESTION_COUNT)
+        preferences.setPostSuggestions(
+            StoredPostSuggestions(
+                slotId = slotId,
+                dayIndex = dayIndex,
+                calendarDay = calendarDay,
+                suggestions = chosen
+            )
+        )
+        return chosen
     }
 
     suspend fun simulateFeedPulse(): Int {

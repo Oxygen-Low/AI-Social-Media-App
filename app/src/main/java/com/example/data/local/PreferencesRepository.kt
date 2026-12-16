@@ -15,6 +15,8 @@ import com.example.ui.theme.AppThemeOption
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 private val Context.aiSocialMediaDataStore: DataStore<Preferences> by preferencesDataStore(name = "ai_social_media_prefs")
@@ -40,6 +42,52 @@ enum class PhotoGenMode(
     BALANCED("Smart Random", "Randomly generates character photos when post text fits a visual scene"),
     FREQUENT("Photo Heavy", "Generates character photos for most visual posts"),
     TEXT_ONLY("Text Only", "Faster text-only pulses without automatic photo generation")
+}
+
+/**
+ * The cached daily post suggestions: three AI-written post texts generated for
+ * one save slot on one simulation day (and one calendar day, so they refresh
+ * when either rolls over). Cleared on regenerate or when the universe changes.
+ */
+data class StoredPostSuggestions(
+    val slotId: String,
+    val dayIndex: Int,
+    val calendarDay: Long,
+    val suggestions: List<String>
+)
+
+private fun encodePostSuggestions(stored: StoredPostSuggestions): String {
+    val arr = JSONArray()
+    stored.suggestions.forEach { arr.put(it) }
+    return JSONObject().apply {
+        put("slotId", stored.slotId)
+        put("dayIndex", stored.dayIndex)
+        put("calendarDay", stored.calendarDay)
+        put("suggestions", arr)
+    }.toString()
+}
+
+private fun decodePostSuggestions(raw: String?): StoredPostSuggestions? {
+    if (raw.isNullOrBlank()) return null
+    return try {
+        val obj = JSONObject(raw)
+        val arr = obj.optJSONArray("suggestions") ?: return null
+        val suggestions = buildList {
+            for (i in 0 until arr.length()) {
+                val text = arr.optString(i, "").trim()
+                if (text.isNotEmpty()) add(text)
+            }
+        }
+        if (suggestions.isEmpty()) return null
+        StoredPostSuggestions(
+            slotId = obj.optString("slotId", ""),
+            dayIndex = obj.optInt("dayIndex", 1),
+            calendarDay = obj.optLong("calendarDay", -1L),
+            suggestions = suggestions
+        )
+    } catch (e: Exception) {
+        null
+    }
 }
 
 data class GlobalSettings(
@@ -75,6 +123,7 @@ class PreferencesRepository(private val context: Context) {
         val BEAVERNET_API_KEY = stringPreferencesKey("beavernet_api_key")
         val HORDE_API_KEY = stringPreferencesKey("horde_api_key")
         val LAST_INTERNAL_BACKUP_AT = longPreferencesKey("last_internal_backup_at")
+        val POST_SUGGESTIONS = stringPreferencesKey("post_suggestions")
     }
 
     val globalSettings: Flow<GlobalSettings> = context.aiSocialMediaDataStore.data.map { prefs ->
@@ -201,6 +250,23 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setLastInternalBackupAt(epochMs: Long) {
         context.aiSocialMediaDataStore.edit { prefs ->
             prefs[Keys.LAST_INTERNAL_BACKUP_AT] = epochMs
+        }
+    }
+
+    /** Cached daily post suggestions for the current slot/day (null when none). */
+    val postSuggestions: Flow<StoredPostSuggestions?> = context.aiSocialMediaDataStore.data.map { prefs ->
+        decodePostSuggestions(prefs[Keys.POST_SUGGESTIONS])
+    }
+
+    suspend fun setPostSuggestions(stored: StoredPostSuggestions) {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs[Keys.POST_SUGGESTIONS] = encodePostSuggestions(stored)
+        }
+    }
+
+    suspend fun clearPostSuggestions() {
+        context.aiSocialMediaDataStore.edit { prefs ->
+            prefs.remove(Keys.POST_SUGGESTIONS)
         }
     }
 
