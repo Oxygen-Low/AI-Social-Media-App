@@ -1724,7 +1724,7 @@ class AiSocialMediaRepository(
         postBitmap: Bitmap?,
         dayIndex: Int
     ): PublishReactions {
-        fun request(bitmap: Bitmap?) = aiService.generatePostReactions(
+        suspend fun request(bitmap: Bitmap?) = aiService.generatePostReactions(
             userProfile = user,
             eligibleCharacters = eligiblePool,
             memory = memory,
