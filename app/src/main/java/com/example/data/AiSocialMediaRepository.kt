@@ -1724,17 +1724,28 @@ class AiSocialMediaRepository(
         postBitmap: Bitmap?,
         dayIndex: Int
     ): PublishReactions {
-        val batch = aiService.generatePostReactions(
+        fun request(bitmap: Bitmap?) = aiService.generatePostReactions(
             userProfile = user,
             eligibleCharacters = eligiblePool,
             memory = memory,
             postAuthorName = user.name,
             postAuthorHandle = user.username,
             post = post,
-            postBitmap = postBitmap,
+            postBitmap = bitmap,
             minComments = 6,
             maxComments = 12
         )
+        val batch = try {
+            request(postBitmap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (postBitmap == null) throw e
+            // Some upstreams reject JSON mode together with image input.
+            // The post's text alone still supports reactions.
+            Log.w(TAG, "Image reaction request failed; retrying without the image", e)
+            request(null)
+        }
         val latest = dao.getPostOnce(post.id)
         if (latest != null) {
             dao.updatePost(latest.copy(likeCount = latest.likeCount + batch.extraLikes))
