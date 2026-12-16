@@ -5,6 +5,7 @@ import com.example.data.local.AccountThought
 import com.example.data.local.AiCharacterEntity
 import com.example.data.local.DEFAULT_UNIVERSE_DESCRIPTION
 import com.example.data.local.DirectMessageEntity
+import com.example.data.local.EventCategory
 import com.example.data.local.EventOptionSpec
 import com.example.data.local.HistoryEntryEntity
 import com.example.data.local.PhotoGenMode
@@ -551,6 +552,16 @@ internal fun newAccountVoiceBlock(): String = """
     - Never reuse another account's description, bio template, verbal tic, or opener style. Generic lines such as "friendly local", "casual neighborhood regular", or "authentic universe voice" are forbidden.
     - New accounts in the same response must sound unmistakably different from each other when read side by side.
 """.trimIndent()
+
+/**
+ * Extra prompt line forcing the event genre, or "" for
+ * [EventCategory.RANDOM] (which must keep the original prompt).
+ */
+internal fun eventCategoryPromptLine(category: EventCategory): String =
+    category.promptDirective?.let { directive ->
+        "- The event MUST be a ${category.label.uppercase()} event: $directive. " +
+            "Keep the title, description, involvedNote, and all 3 options inside that genre."
+    }.orEmpty()
 
 class SocialAiService(
     private val beaverApiKeyProvider: suspend () -> String,
@@ -1157,13 +1168,21 @@ class SocialAiService(
     suspend fun generateRandomEvent(
         userProfile: UserProfileEntity,
         eligibleCharacters: List<AiCharacterEntity>,
-        memory: AiMemory
+        memory: AiMemory,
+        eventCategory: EventCategory = EventCategory.RANDOM
     ): RandomEventDraft {
         val universe = formatUniverseBlock(userProfile.universeDescription)
         val memoryBlock = memory.renderPublic(AiMemoryBudget.DEEP)
         val accountList = eligibleCharacters.filter { it.isUserCreated }.take(16).joinToString("\n") { c ->
             "- [USER-CREATED] ${c.name} (@${c.username}): ${c.bio}${loreDescriptor(c.loreDescription)}"
         }.ifBlank { "(No custom accounts yet. Center the event on the active user, the universe, and named places/groups rather than specific accounts)" }
+
+        // RANDOM contributes nothing, keeping the prompt identical to the
+        // pre-picker behavior.
+        val categoryRequirement = eventCategoryPromptLine(eventCategory)
+            .takeIf { it.isNotBlank() }
+            ?.let { "\n$it" }
+            .orEmpty()
 
         val prompt = """
             Generate a fresh, unexpected random social/world EVENT for the user inside this universe.
@@ -1184,7 +1203,7 @@ class SocialAiService(
               * `description`: **3 to 5 sentences total** (aim for 4; NEVER more than 5). Vivid but tight: the setup, what just changed / the twist, and why it matters now. No extra backstory paragraphs or scene-setting padding.
               * `involvedNote`: at most 1 short sentence naming who or what is involved (or empty if none).
             - Only name or `@mention` USER-CREATED accounts or the active user in `title`, `description`, `involvedNote`, and `options`: NEVER name or `@mention` a Starter Cast, News, or Community account.
-            - Continue established storylines where it feels natural, and escalate consequences of past player choices instead of ignoring them.
+            - Continue established storylines where it feels natural, and escalate consequences of past player choices instead of ignoring them.$categoryRequirement
             - Provide **exactly 3** distinct `options` representing meaningfully different ways ${userProfile.name} can respond. Each option: `title` one short phrase; `description` **1 to 3 SHORT sentences** (aim for 1-2) saying what the player does and its immediate hook. Do NOT narrate the outcome (that comes after they choose); `toneHint` a word or two.
             - Keep everything tight, vivid, and grounded in the universe. Brevity is strict: when in doubt, cut a sentence rather than add one.
         """.trimIndent()

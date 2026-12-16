@@ -54,6 +54,7 @@ class EventPulseOnExitTest {
     @Test
     fun `states before a resolution do not pulse`() {
         assertNull(EventModalState.Closed.pendingEventPulseDay())
+        assertNull(EventModalState.ChoosingType().pendingEventPulseDay())
         assertNull(EventModalState.GeneratingEvent.pendingEventPulseDay())
         assertNull(EventModalState.GenerationFailed("boom").pendingEventPulseDay())
         assertNull(EventModalState.Ready(draft = draft).pendingEventPulseDay())

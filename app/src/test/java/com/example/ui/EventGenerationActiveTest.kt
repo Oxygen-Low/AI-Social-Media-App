@@ -33,6 +33,7 @@ class EventGenerationActiveTest {
     @Test
     fun `closed failed and ready states are not generating`() {
         assertFalse(EventModalState.Closed.isActivelyGenerating())
+        assertFalse(EventModalState.ChoosingType().isActivelyGenerating())
         assertFalse(EventModalState.GenerationFailed("boom").isActivelyGenerating())
         assertFalse(EventModalState.Ready(draft = draft).isActivelyGenerating())
     }

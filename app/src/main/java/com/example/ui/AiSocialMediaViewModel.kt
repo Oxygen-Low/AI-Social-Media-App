@@ -14,6 +14,7 @@ import com.example.data.local.AiCharacterEntity
 import com.example.data.local.BackupException
 import com.example.data.local.BackupManager
 import com.example.data.local.DirectMessageEntity
+import com.example.data.local.EventCategory
 import com.example.data.local.InternalBackupInfo
 import com.example.data.local.PendingBackupRestore
 import com.example.data.local.HistoryEntryDisplay
@@ -108,6 +109,9 @@ data class ImpactBannerData(
 
 sealed interface EventModalState {
     data object Closed : EventModalState
+
+    /** Pre-generation picker: the user chooses the event genre (or Random). */
+    data class ChoosingType(val selected: EventCategory = EventCategory.RANDOM) : EventModalState
     data object GeneratingEvent : EventModalState
     data class GenerationFailed(val message: String) : EventModalState
     data class Ready(
@@ -140,7 +144,9 @@ internal fun EventModalState.isActivelyGenerating(): Boolean = when (this) {
     is EventModalState.Resolving -> true
     is EventModalState.Resolved -> isRegeneratingResponses
     EventModalState.Closed -> false
-    is EventModalState.GenerationFailed, is EventModalState.Ready -> false
+    is EventModalState.ChoosingType,
+    is EventModalState.GenerationFailed,
+    is EventModalState.Ready -> false
 }
 
 /**
@@ -416,6 +422,9 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     private val _eventModalState = MutableStateFlow<EventModalState>(EventModalState.Closed)
     val eventModalState: StateFlow<EventModalState> = _eventModalState.asStateFlow()
+
+    /** Last genre picked in the event sheet; retries reuse it for this session. */
+    private var lastEventCategory = EventCategory.RANDOM
 
     private val _topImpactBanner = MutableStateFlow<ImpactBannerData?>(null)
     val topImpactBanner: StateFlow<ImpactBannerData?> = _topImpactBanner.asStateFlow()
@@ -1425,6 +1434,26 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    /** Opens the sheet on the type picker instead of generating immediately. */
+    fun openEventTypeChooser() {
+        if (_eventModalState.value is EventModalState.GeneratingEvent ||
+            _eventModalState.value is EventModalState.Resolving
+        ) return
+        _eventModalState.value = EventModalState.ChoosingType(selected = lastEventCategory)
+    }
+
+    fun selectEventType(category: EventCategory) {
+        val current = _eventModalState.value as? EventModalState.ChoosingType ?: return
+        _eventModalState.value = current.copy(selected = category)
+    }
+
+    /** Generates an event using the genre picked in the [EventModalState.ChoosingType] step. */
+    fun generateEvent() {
+        val current = _eventModalState.value as? EventModalState.ChoosingType ?: return
+        lastEventCategory = current.selected
+        openAndGenerateEvent()
+    }
+
     fun openAndGenerateEvent() {
         if (_eventModalState.value is EventModalState.GeneratingEvent ||
             _eventModalState.value is EventModalState.Resolving
@@ -1442,7 +1471,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         _eventModalState.value = EventModalState.GeneratingEvent
         viewModelScope.launch {
             try {
-                val draft = repository.generateRandomEvent()
+                val draft = repository.generateRandomEvent(lastEventCategory)
                 _eventModalState.value = EventModalState.Ready(
                     draft = draft,
                     selectedOptionIndex = 0,

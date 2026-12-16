@@ -1,6 +1,7 @@
 package com.example.ai
 
 import com.example.data.local.AiCharacterEntity
+import com.example.data.local.EventCategory
 import com.example.data.local.UserProfileEntity
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -462,6 +463,24 @@ class SocialAiServiceTest {
         assertTrue(parsePostSuggestionTexts("not json", emptyList()).isEmpty())
         assertTrue(parsePostSuggestionTexts("""{"suggestions":[]}""", emptyList()).isEmpty())
         assertTrue(parsePostSuggestionTexts("", emptyList()).isEmpty())
+    }
+
+    @Test
+    fun `random event category adds no prompt directive`() {
+        assertEquals("", eventCategoryPromptLine(EventCategory.RANDOM))
+    }
+
+    @Test
+    fun `forced event categories add a genre directive to the prompt`() {
+        EventCategory.entries.filter { it != EventCategory.RANDOM }.forEach { category ->
+            val line = eventCategoryPromptLine(category)
+            assertTrue(line.contains(category.label.uppercase()))
+            assertTrue(line.contains(category.promptDirective!!))
+        }
+        assertTrue(
+            eventCategoryPromptLine(EventCategory.COMBAT)
+                .startsWith("- The event MUST be a COMBAT event")
+        )
     }
 
     private fun account(

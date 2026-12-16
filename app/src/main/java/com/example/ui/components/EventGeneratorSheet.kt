@@ -57,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.local.EventCategory
 import com.example.data.local.GenerationProgress
 import com.example.data.local.d20TierLabel
 import com.example.ui.EventModalState
@@ -68,6 +69,8 @@ fun EventGeneratorSheet(
     state: EventModalState,
     onDismiss: () -> Unit,
     onRegenerateEvent: () -> Unit,
+    onSelectEventType: (EventCategory) -> Unit,
+    onGenerateEvent: () -> Unit,
     onSelectOption: (Int) -> Unit,
     onToggleDiceRoll: (Boolean) -> Unit,
     onSetManualD20: (Int) -> Unit,
@@ -100,6 +103,65 @@ fun EventGeneratorSheet(
             ) { current ->
                 when (current) {
                     EventModalState.Closed -> Unit
+
+                    is EventModalState.ChoosingType -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Generate an Event",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(modifier = Modifier.weight(1f))
+                                IconButton(onClick = onDismiss) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "Close event sheet")
+                                }
+                            }
+                            Text(
+                                text = "Pick a type to steer the story. Random keeps the classic surprise.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                EventCategory.entries.forEach { category ->
+                                    FilterChip(
+                                        selected = current.selected == category,
+                                        onClick = { onSelectEventType(category) },
+                                        label = { Text(category.label) },
+                                        modifier = Modifier.testTag(
+                                            "event_type_${category.name.lowercase()}"
+                                        )
+                                    )
+                                }
+                            }
+                            Button(
+                                onClick = onGenerateEvent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("generate_event_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.AutoAwesome,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    if (current.selected == EventCategory.RANDOM) {
+                                        "Generate Random Event"
+                                    } else {
+                                        "Generate ${current.selected.label} Event"
+                                    }
+                                )
+                            }
+                        }
+                    }
 
                     EventModalState.GeneratingEvent -> {
                         Column(
