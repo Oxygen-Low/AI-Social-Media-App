@@ -98,6 +98,7 @@ class PublishPostFlowTest {
     fun publishingSavesThePostBeforeFillingTheDayAndReportsGenerationFailure() {
         runBlocking {
             seedUserAndCast()
+            prefs.setAutoReactionsEnabled(true)
 
             var callbackGenerating: Boolean? = null
             var postVisibleAtCallback = false
