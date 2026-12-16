@@ -1281,7 +1281,18 @@ class AiSocialMediaRepository(
         }
     }
 
-    suspend fun simulateFeedPulse(): Int {
+    suspend fun simulateFeedPulse(): Int = runFeedPulse(targetDay = null)
+
+    /**
+     * Fills an already-open simulation day with a Pulse batch. Used when a
+     * resolved event's outcome menu closes: resolving the event opened its
+     * day, and this gives that day the feed posts (and reactions) a Pulse
+     * would have made. Unlike [simulateFeedPulse] it does not open another
+     * day, so the event and its aftermath share one day.
+     */
+    suspend fun simulateFeedPulseForDay(dayIndex: Int): Int = runFeedPulse(targetDay = dayIndex)
+
+    private suspend fun runFeedPulse(targetDay: Int?): Int {
         val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
         val allCharacters = dao.getAllCharactersOnce()
         val eligiblePool = allCharacters
@@ -1297,7 +1308,7 @@ class AiSocialMediaRepository(
         )
         return try {
             generateDayFeed(
-                targetDay = null,
+                targetDay = targetDay,
                 user = user,
                 eligiblePool = eligiblePool,
                 memory = memory,

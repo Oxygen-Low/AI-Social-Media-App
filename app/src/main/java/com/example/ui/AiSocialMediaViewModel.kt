@@ -143,6 +143,18 @@ internal fun EventModalState.isActivelyGenerating(): Boolean = when (this) {
     is EventModalState.GenerationFailed, is EventModalState.Ready -> false
 }
 
+/**
+ * Day whose feed still needs a Pulse once the event outcome menu closes, or
+ * null when closing the modal should not pulse. A resolved event has already
+ * opened its day, but retrying the outcome ("Regen Replies") keeps the menu
+ * open, so the pulse runs only when the user actually exits.
+ */
+internal fun EventModalState.pendingEventPulseDay(): Int? = when (this) {
+    is EventModalState.Resolved ->
+        if (isRegeneratingResponses) null else entry.entity.dayIndex
+    else -> null
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class AiSocialMediaViewModel(application: Application) : AndroidViewModel(application) {
     private val database = AiSocialMediaDatabase.getInstance(application)
@@ -1580,7 +1592,33 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun dismissEventModal() {
+        val closing = _eventModalState.value
         _eventModalState.value = EventModalState.Closed
+        closing.pendingEventPulseDay()?.let { dayIndex -> launchEventOutcomePulse(dayIndex) }
+    }
+
+    /**
+     * Runs the day's Pulse after a resolved event's outcome menu closes. The
+     * event already opened its day in the repository, so this fills that same
+     * day with feed posts instead of opening another one. Retries inside the
+     * menu never reach here, so a day is pulsed at most once.
+     */
+    private fun launchEventOutcomePulse(dayIndex: Int) {
+        if (_feedTaskState.value is AiTaskState.Loading) return
+        viewModelScope.launch {
+            _feedTaskState.value = AiTaskState.Loading("Simulating universe activity...")
+            try {
+                repository.simulateFeedPulseForDay(dayIndex)
+                _feedTaskState.value = AiTaskState.Idle
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Feed pulse after event failed", e)
+                _feedTaskState.value = AiTaskState.Error(
+                    e.localizedMessage ?: "Couldn't generate AI feed posts."
+                )
+            }
+        }
     }
 
     fun generateRelationshipTitleForType(characterId: String, titleType: RelationshipTitleType) {

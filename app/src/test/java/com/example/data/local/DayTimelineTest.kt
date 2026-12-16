@@ -178,4 +178,32 @@ class DayTimelineTest {
             assertEquals(1, dao.getPostOnce("post_seed")?.dayIndex)
         }
     }
+
+    @Test
+    fun fillingAnAlreadyOpenDayWithAPulseDoesNotOpenAnotherDay() {
+        runBlocking {
+            dao.upsertUserProfile(user)
+            dao.upsertCharacter(maya)
+            dao.upsertPost(
+                SocialPostEntity(
+                    id = "post_seed", authorId = maya.id, isUserAuthor = false,
+                    textContent = "seed", createdAt = millisDaysAgo(0), dayIndex = 1
+                )
+            )
+            repository.setAutoReactionsEnabled(false)
+            // An event-like action opens a day...
+            val opened = repository.publishUserPost("opens a day", null, null)
+            val day = opened.historyEntry.dayIndex
+            assertEquals(day, dao.getCurrentDayOnce())
+
+            // ...and the Pulse that follows it fills that same day instead of
+            // opening another one. (Blank API key: the AI call fails fast.)
+            try {
+                repository.simulateFeedPulseForDay(day)
+            } catch (_: Exception) {
+                // The day assignment is what this test checks.
+            }
+            assertEquals(day, dao.getCurrentDayOnce())
+        }
+    }
 }
