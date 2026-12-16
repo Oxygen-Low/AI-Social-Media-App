@@ -14,8 +14,7 @@ class BeaverNetClientTest {
         assertEquals(
             listOf(
                 BeaverNetModels.GLM_STEAM,
-                BeaverNetModels.DEEPSEEK_FLASH,
-                BeaverNetModels.ARTEMIS,
+                BeaverNetModels.QWEN_UNBOUND,
                 BeaverNetModels.ORNITH
             ),
             BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = emptySet())
@@ -27,14 +26,43 @@ class BeaverNetClientTest {
         val queued = setOf(BeaverNetModels.bareName(BeaverNetModels.GLM_STEAM))
         val ordered = BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = queued)
         assertFalse(BeaverNetModels.GLM_STEAM in ordered)
-        assertEquals(BeaverNetModels.DEEPSEEK_FLASH, ordered.first())
+        assertEquals(BeaverNetModels.QWEN_UNBOUND, ordered.first())
+    }
+
+    @Test
+    fun `any queued model is skipped for this request`() {
+        // Middle model queued: go down the list around it.
+        val queuedMiddle = setOf(BeaverNetModels.bareName(BeaverNetModels.QWEN_UNBOUND))
+        assertEquals(
+            listOf(BeaverNetModels.GLM_STEAM, BeaverNetModels.ORNITH),
+            BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = queuedMiddle)
+        )
+
+        // Top two queued: only the bottom priority model remains.
+        val queuedTopTwo = setOf(
+            BeaverNetModels.bareName(BeaverNetModels.GLM_STEAM),
+            BeaverNetModels.bareName(BeaverNetModels.QWEN_UNBOUND)
+        )
+        assertEquals(
+            listOf(BeaverNetModels.ORNITH),
+            BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = queuedTopTwo)
+        )
+
+        // Every model queued: no queue-free candidate (the client waits and
+        // restarts selection from the top instead of joining a queue).
+        val queuedAll = BeaverNetModels.preferred.map { BeaverNetModels.bareName(it) }.toSet()
+        assertTrue(
+            BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = queuedAll).isEmpty()
+        )
+        assertTrue(BeaverNetModels.isQueued(BeaverNetModels.ORNITH, queuedAll))
+        assertFalse(BeaverNetModels.isQueued(BeaverNetModels.ORNITH, emptySet()))
     }
 
     @Test
     fun `image requests only use vision-capable models`() {
         val ordered = BeaverNetModels.orderedModels(hasImage = true, queuedBareModels = emptySet())
         assertEquals(
-            listOf(BeaverNetModels.GLM_STEAM, BeaverNetModels.DEEPSEEK_FLASH),
+            listOf(BeaverNetModels.GLM_STEAM, BeaverNetModels.QWEN_UNBOUND),
             ordered
         )
     }
@@ -43,8 +71,7 @@ class BeaverNetClientTest {
     fun `long memory prompts skip models with a small context window`() {
         assertEquals(
             listOf(
-                BeaverNetModels.DEEPSEEK_FLASH,
-                BeaverNetModels.ARTEMIS,
+                BeaverNetModels.QWEN_UNBOUND,
                 BeaverNetModels.ORNITH
             ),
             BeaverNetModels.orderedModels(
@@ -56,7 +83,7 @@ class BeaverNetClientTest {
         )
 
         assertEquals(
-            listOf(BeaverNetModels.DEEPSEEK_FLASH, BeaverNetModels.ARTEMIS),
+            listOf(BeaverNetModels.QWEN_UNBOUND),
             BeaverNetModels.orderedModels(
                 hasImage = false,
                 queuedBareModels = emptySet(),
@@ -69,7 +96,7 @@ class BeaverNetClientTest {
     @Test
     fun `large image prompts keep only vision models that fit`() {
         assertEquals(
-            listOf(BeaverNetModels.DEEPSEEK_FLASH),
+            listOf(BeaverNetModels.QWEN_UNBOUND),
             BeaverNetModels.orderedModels(
                 hasImage = true,
                 queuedBareModels = emptySet(),
@@ -106,14 +133,14 @@ class BeaverNetClientTest {
         val now = 1_000_000L
         val unavailable = mapOf(
             BeaverNetModels.GLM_STEAM to now + 60_000L,
-            BeaverNetModels.DEEPSEEK_FLASH to now - 1L
+            BeaverNetModels.QWEN_UNBOUND to now - 1L
         )
         val filtered = BeaverNetModels.filterUnavailable(
             BeaverNetModels.preferred, unavailable, now
         )
         assertFalse(BeaverNetModels.GLM_STEAM in filtered)
-        assertTrue(BeaverNetModels.DEEPSEEK_FLASH in filtered)
-        assertEquals(3, filtered.size)
+        assertTrue(BeaverNetModels.QWEN_UNBOUND in filtered)
+        assertEquals(2, filtered.size)
     }
 
     @Test
@@ -142,7 +169,7 @@ class BeaverNetClientTest {
 
         val ordered = BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = busy)
         assertFalse(BeaverNetModels.GLM_STEAM in ordered)
-        assertEquals(BeaverNetModels.DEEPSEEK_FLASH, ordered.first())
+        assertEquals(BeaverNetModels.QWEN_UNBOUND, ordered.first())
     }
 
     @Test
@@ -183,16 +210,19 @@ class BeaverNetClientTest {
     }
 
     @Test
-    fun `GLM is skipped while another request from this client is in flight`() {
-        val queued = BeaverNetModels.withInFlightGlm(emptySet(), setOf(BeaverNetModels.GLM_STEAM))
-        assertFalse(
-            BeaverNetModels.GLM_STEAM in
-                BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = queued)
+    fun `models are skipped while another request from this client is in flight`() {
+        val queued = BeaverNetModels.withInFlightModels(
+            emptySet(),
+            setOf(BeaverNetModels.GLM_STEAM, BeaverNetModels.QWEN_UNBOUND)
         )
+        val ordered = BeaverNetModels.orderedModels(hasImage = false, queuedBareModels = queued)
+        assertFalse(BeaverNetModels.GLM_STEAM in ordered)
+        assertFalse(BeaverNetModels.QWEN_UNBOUND in ordered)
+        assertEquals(listOf(BeaverNetModels.ORNITH), ordered)
         assertTrue(
             BeaverNetModels.GLM_STEAM in BeaverNetModels.orderedModels(
                 hasImage = false,
-                queuedBareModels = BeaverNetModels.withInFlightGlm(emptySet(), emptySet())
+                queuedBareModels = BeaverNetModels.withInFlightModels(emptySet(), emptySet())
             )
         )
     }

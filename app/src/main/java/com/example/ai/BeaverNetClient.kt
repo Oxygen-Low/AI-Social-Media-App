@@ -5,6 +5,7 @@ import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -95,25 +96,24 @@ fun extractJsonObject(raw: String): String {
 
 object BeaverNetModels {
     const val GLM_STEAM = "iamroot/vllm8000-reasoning/GLM-Steam-320B-A18B-v2"
-    const val DEEPSEEK_FLASH = "blue/DeepSeek-V4.1-Flash"
-    const val ARTEMIS = "Sheer/Artemis-31B-1.2-Q8"
+    const val QWEN_UNBOUND = "iamroot/vllm8002-vision/Qwen4-35B-A3B-Unbound"
     const val ORNITH = "Cgg507/ornith-1.5-35b-a3b-reap20-v3"
 
     /** Fallback order for every text request, most preferred first. */
-    val preferred: List<String> = listOf(GLM_STEAM, DEEPSEEK_FLASH, ARTEMIS, ORNITH)
+    val preferred: List<String> = listOf(GLM_STEAM, QWEN_UNBOUND, ORNITH)
 
     /** Models verified to accept image input (checked against GET /v1/models). */
-    val visionCapable: Set<String> = setOf(GLM_STEAM, DEEPSEEK_FLASH)
+    val visionCapable: Set<String> = setOf(GLM_STEAM, QWEN_UNBOUND)
 
     /**
-     * Context windows reported by BeaverNet. GLM is intentionally first for
-     * quick, small prompts, but long-memory prompts must skip it instead of
-     * burning a failed attempt.
+     * Context windows used to skip models a prompt cannot fit in. GLM is
+     * intentionally first for quick, small prompts, but long-memory prompts
+     * must skip it instead of burning a failed attempt. Qwen advertises 1M
+     * but its capability check verified 131,072, so use the verified length.
      */
     val contextWindowTokens: Map<String, Int> = mapOf(
         GLM_STEAM to 32_000,
-        DEEPSEEK_FLASH to 1_048_576,
-        ARTEMIS to 109_000,
+        QWEN_UNBOUND to 131_072,
         // Not advertised reliably; use a conservative value that still handles memory.
         ORNITH to 65_536
     )
@@ -130,9 +130,10 @@ object BeaverNetModels {
         modelId.trim().substringAfterLast('/').lowercase()
 
     /**
-     * Busy means any slot occupied or anyone waiting. GLM has a single slot,
-     * so any active generation (or a non-empty queue) means a new request
-     * would only sit in the upstream queue; skip to the next model instead.
+     * Busy means any slot occupied or anyone waiting. These upstreams have
+     * a single slot, so any active generation (or a non-empty queue) means a
+     * new request would only sit in the upstream queue; skip to the next
+     * model instead.
      */
     fun isQueueBusy(waitingForSlot: Int, activeCount: Int, queueLength: Int, full: Boolean): Boolean =
         full || waitingForSlot > 0 || queueLength > 0 || activeCount > 0
@@ -178,12 +179,18 @@ object BeaverNetModels {
     }
 
     /**
-     * Adds GLM to the busy set while this client already has a GLM attempt in
-     * flight, so a concurrent request does not join the upstream queue
-     * behind it instead of using the next model.
+     * Adds models this client already has in flight to the busy set, so a
+     * concurrent request does not join the upstream queue behind them
+     * instead of using the next model.
      */
-    fun withInFlightGlm(queuedBareModels: Set<String>, inFlightModels: Set<String>): Set<String> =
-        if (GLM_STEAM in inFlightModels) queuedBareModels + GLM_STEAM else queuedBareModels
+    fun withInFlightModels(queuedBareModels: Set<String>, inFlightModels: Set<String>): Set<String> =
+        queuedBareModels + inFlightModels
+
+    /** True when [modelId] appears (in any naming form) in a busy-queue set. */
+    fun isQueued(modelId: String, queuedBareModels: Set<String>): Boolean {
+        val key = queueMatchKey(modelId)
+        return queuedBareModels.any { queueMatchKey(it) == key }
+    }
 
     /** Conservative character-based estimate; English is ~4 chars per token. */
     fun estimatePromptTokens(vararg text: String): Int =
@@ -195,8 +202,8 @@ object BeaverNetModels {
     }
 
     /**
-     * Models to try for one request, in order. The first-choice GLM model is
-     * skipped entirely while its upstream is generating or has a queue;
+     * Models to try for one request, in order. Any model whose upstream is
+     * generating or has a queue is skipped entirely for this request;
      * vision-incapable models are skipped when the request includes an image;
      * and models whose context is too small for this prompt+output are
      * skipped before the call.
@@ -211,7 +218,7 @@ object BeaverNetModels {
         val queuedKeys = queuedBareModels.mapTo(mutableSetOf()) { queueMatchKey(it) }
         return preferred.filter { model ->
             (!hasImage || model in visionCapable) &&
-                !(model == GLM_STEAM && queueMatchKey(model) in queuedKeys) &&
+                queueMatchKey(model) !in queuedKeys &&
                 (promptTokens <= 0 || fitsContext(model, promptTokens, maxOutputTokens))
         }
     }
@@ -235,9 +242,12 @@ object BeaverNetModels {
  *    request: [keyIssuePauseHandler] shows a dialog asking the user to
  *    re-check/reset their key; when it returns, the same request retries
  *    (up to [MAX_KEY_PAUSES_PER_REQUEST] pauses, then it gives up).
- *  - The first-choice GLM model is also skipped pre-emptively while its
- *    upstream is generating or has a queue (GET /v1/queue snapshot), or
- *    while this client already has a GLM attempt in flight.
+ *  - Every model is checked against a fresh GET /v1/queue snapshot right
+ *    before its attempt is sent, and skipped for this request while its
+ *    upstream is generating or has a queue (including models this client
+ *    already has in flight). If every candidate is queued, the request
+ *    waits briefly and restarts selection from the top priority model
+ *    instead of sitting in an upstream queue.
  */
 class BeaverNetClient(
     private val apiKeyProvider: suspend () -> String,
@@ -258,9 +268,6 @@ class BeaverNetClient(
 
     private fun Throwable.failureDetail(): String =
         "${javaClass.simpleName}${message?.let { ": $it" } ?: ""}".take(160)
-
-    private var busyQueueCache: Set<String> = emptySet()
-    private var busyQueueCacheAtMs = 0L
 
     private val unavailableLock = Any()
     private val unavailableUntilMs = mutableMapOf<String, Long>()
@@ -290,7 +297,7 @@ class BeaverNetClient(
             }
 
             failures.clear()
-            val models = orderedModels(
+            val models = candidateModels(
                 hasImage = imageBitmap != null,
                 promptTokens = promptTokens,
                 maxOutputTokens = maxTokens
@@ -306,8 +313,14 @@ class BeaverNetClient(
                 BeaverChatMessage("user", userPrompt)
             )
             var retryAfterPause = false
+            var attemptedAnyModel = false
 
             for (model in models) {
+                // Fresh queue check right before this attempt is sent: a
+                // queue that started on the model we just picked must not
+                // slow this request down, so skip down the list instead.
+                if (isQueueBusyNow(model)) continue
+                attemptedAnyModel = true
                 markInFlight(model)
                 try {
                     val content = withTimeout(ATTEMPT_TIMEOUT_MS) {
@@ -349,6 +362,13 @@ class BeaverNetClient(
                 }
             }
             if (!retryAfterPause) {
+                if (!attemptedAnyModel) {
+                    // Every candidate (down to the bottom priority model)
+                    // had a queue at its pre-send check: wait briefly, then
+                    // restart selection from the top priority model.
+                    delay(QUEUE_RETRY_DELAY_MS)
+                    continue
+                }
                 throw aggregateFailure(failures)
             }
             // User pressed Continue in the key dialog: retry the whole request.
@@ -377,7 +397,7 @@ class BeaverNetClient(
             }
 
             failures.clear()
-            val models = orderedModels(
+            val models = candidateModels(
                 hasImage = false,
                 promptTokens = promptTokens,
                 maxOutputTokens = STREAM_OUTPUT_RESERVE_TOKENS
@@ -389,8 +409,13 @@ class BeaverNetClient(
                 )
             }
             var retryAfterPause = false
+            var attemptedAnyModel = false
 
             for (model in models) {
+                // Fresh queue check right before this attempt is sent (see
+                // completeJson); after streaming starts we never restart.
+                if (isQueueBusyNow(model)) continue
+                attemptedAnyModel = true
                 val buffer = StringBuilder()
                 var receivedDelta = false
                 markInFlight(model)
@@ -448,6 +473,12 @@ class BeaverNetClient(
                 }
             }
             if (!retryAfterPause) {
+                if (!attemptedAnyModel) {
+                    // Every candidate was queued at its pre-send check:
+                    // wait briefly, then restart from the top priority model.
+                    delay(QUEUE_RETRY_DELAY_MS)
+                    continue
+                }
                 throw aggregateFailure(failures)
             }
         }
@@ -500,14 +531,12 @@ class BeaverNetClient(
 
     /**
      * Match keys of models whose upstream is currently generating or has a
-     * queue, from GET /v1/queue (needs no key). Only successful responses
-     * are cached, and only briefly; failures are logged and never cached,
-     * and simply mean no model is skipped on queue grounds for this request.
+     * queue, from GET /v1/queue (needs no key). Fetched fresh on every
+     * check, never cached: a snapshot even a few seconds old could send
+     * the request into a queue that has just formed. Failures are logged
+     * and simply mean no model is skipped on queue grounds for this check.
      */
     private suspend fun fetchBusyQueueModels(): Set<String> = withContext(Dispatchers.IO) {
-        if (System.currentTimeMillis() - busyQueueCacheAtMs < QUEUE_CACHE_TTL_MS) {
-            return@withContext busyQueueCache
-        }
         try {
             val connection = openConnection(QUEUE_URL, bearerKey = null)
             connection.requestMethod = "GET"
@@ -520,10 +549,7 @@ class BeaverNetClient(
                     Log.w(TAG, "BeaverNet queue pre-check failed with HTTP $code")
                     return@withContext emptySet()
                 }
-                val busy = BeaverNetModels.parseBusyQueueModels(readBody(connection))
-                busyQueueCache = busy
-                busyQueueCacheAtMs = System.currentTimeMillis()
-                busy
+                BeaverNetModels.parseBusyQueueModels(readBody(connection))
             } finally {
                 connection.disconnect()
             }
@@ -535,23 +561,36 @@ class BeaverNetClient(
         }
     }
 
-    private suspend fun orderedModels(
+    /**
+     * Candidates for one request in priority order, ignoring queues (those
+     * are checked per attempt in [isQueueBusyNow]): vision/context fit plus
+     * rate-limit cooldowns already expired are applied here.
+     */
+    private fun candidateModels(
         hasImage: Boolean,
         promptTokens: Int,
         maxOutputTokens: Int
     ): List<String> {
-        val queued = BeaverNetModels.withInFlightGlm(
-            fetchBusyQueueModels(), inFlightSnapshot()
-        )
         val curated = BeaverNetModels.orderedModels(
             hasImage = hasImage,
-            queuedBareModels = queued,
+            queuedBareModels = emptySet(),
             promptTokens = promptTokens,
             maxOutputTokens = maxOutputTokens
         )
         return BeaverNetModels.filterUnavailable(
             curated, unavailableSnapshot(), System.currentTimeMillis()
         )
+    }
+
+    /**
+     * Fresh queue check for one model, called right before its attempt is
+     * sent. Models this client already has in flight count as busy too.
+     */
+    private suspend fun isQueueBusyNow(model: String): Boolean {
+        val busy = BeaverNetModels.withInFlightModels(
+            fetchBusyQueueModels(), inFlightSnapshot()
+        )
+        return BeaverNetModels.isQueued(model, busy)
     }
 
     // --- HTTP -------------------------------------------------------------------
@@ -723,7 +762,7 @@ class BeaverNetClient(
         const val CONNECT_TIMEOUT_MS = 15_000
         const val READ_TIMEOUT_MS = 120_000
         const val ATTEMPT_TIMEOUT_MS = 150_000L
-        const val QUEUE_CACHE_TTL_MS = 5_000L
+        const val QUEUE_RETRY_DELAY_MS = 2_000L
         const val QUEUE_TIMEOUT_MS = 5_000
         const val MAX_KEY_PAUSES_PER_REQUEST = 2
         const val STREAM_OUTPUT_RESERVE_TOKENS = 2048
