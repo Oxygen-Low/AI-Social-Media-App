@@ -284,6 +284,11 @@ class BeaverNetClient(
         var pausesLeft = MAX_KEY_PAUSES_PER_REQUEST
         val failures = mutableListOf<ModelFailure>()
         val promptTokens = BeaverNetModels.estimatePromptTokens(system, userPrompt)
+        // After this long of every candidate being queued, stop avoiding
+        // queues and take the top candidate anyway, so a busy period cannot
+        // stall a request forever.
+        var queueWaitStartedAtMs = 0L
+        var forceQueueAttempt = false
 
         while (true) {
             val key = apiKeyProvider().trim()
@@ -319,7 +324,7 @@ class BeaverNetClient(
                 // Fresh queue check right before this attempt is sent: a
                 // queue that started on the model we just picked must not
                 // slow this request down, so skip down the list instead.
-                if (isQueueBusyNow(model)) continue
+                if (!forceQueueAttempt && isQueueBusyNow(model)) continue
                 attemptedAnyModel = true
                 markInFlight(model)
                 try {
@@ -366,6 +371,14 @@ class BeaverNetClient(
                     // Every candidate (down to the bottom priority model)
                     // had a queue at its pre-send check: wait briefly, then
                     // restart selection from the top priority model.
+                    val now = System.currentTimeMillis()
+                    if (queueWaitStartedAtMs == 0L) queueWaitStartedAtMs = now
+                    if (!forceQueueAttempt && now - queueWaitStartedAtMs >= MAX_QUEUE_WAIT_MS) {
+                        // Queues never cleared: accept a queue on the top
+                        // candidate instead of waiting forever.
+                        forceQueueAttempt = true
+                        continue
+                    }
                     delay(QUEUE_RETRY_DELAY_MS)
                     continue
                 }
@@ -384,6 +397,9 @@ class BeaverNetClient(
         val promptTokens = BeaverNetModels.estimatePromptTokens(
             messages.joinToString("\n") { it.content }
         )
+        // See completeJson: cap the all-queued wait.
+        var queueWaitStartedAtMs = 0L
+        var forceQueueAttempt = false
 
         while (true) {
             val key = apiKeyProvider().trim()
@@ -414,7 +430,7 @@ class BeaverNetClient(
             for (model in models) {
                 // Fresh queue check right before this attempt is sent (see
                 // completeJson); after streaming starts we never restart.
-                if (isQueueBusyNow(model)) continue
+                if (!forceQueueAttempt && isQueueBusyNow(model)) continue
                 attemptedAnyModel = true
                 val buffer = StringBuilder()
                 var receivedDelta = false
@@ -476,6 +492,12 @@ class BeaverNetClient(
                 if (!attemptedAnyModel) {
                     // Every candidate was queued at its pre-send check:
                     // wait briefly, then restart from the top priority model.
+                    val now = System.currentTimeMillis()
+                    if (queueWaitStartedAtMs == 0L) queueWaitStartedAtMs = now
+                    if (!forceQueueAttempt && now - queueWaitStartedAtMs >= MAX_QUEUE_WAIT_MS) {
+                        forceQueueAttempt = true
+                        continue
+                    }
                     delay(QUEUE_RETRY_DELAY_MS)
                     continue
                 }
@@ -763,6 +785,7 @@ class BeaverNetClient(
         const val READ_TIMEOUT_MS = 120_000
         const val ATTEMPT_TIMEOUT_MS = 150_000L
         const val QUEUE_RETRY_DELAY_MS = 2_000L
+        const val MAX_QUEUE_WAIT_MS = 30_000L
         const val QUEUE_TIMEOUT_MS = 5_000
         const val MAX_KEY_PAUSES_PER_REQUEST = 2
         const val STREAM_OUTPUT_RESERVE_TOKENS = 2048

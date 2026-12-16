@@ -72,7 +72,9 @@ enum class NewSlotMode {
 data class PublishPostOutcome(
     val postId: String,
     val historyEntry: HistoryEntryEntity,
-    val bannerPreview: String
+    val bannerPreview: String,
+    /** Non-null when the post saved but its AI reactions/day fill failed. */
+    val generationError: String? = null
 )
 
 data class ResolvedEventOutcome(
@@ -320,6 +322,11 @@ class AiSocialMediaRepository(
         synchronized(generationProgressLock) {
             _generationProgress.value = progress
         }
+    }
+
+    /** Text items already completed in the current progress run, if any. */
+    private fun currentTextDone(): Int = synchronized(generationProgressLock) {
+        _generationProgress.value?.textDone ?: 0
     }
 
     private fun updateGenerationProgress(transform: (GenerationProgress) -> GenerationProgress) {
@@ -1192,10 +1199,11 @@ class AiSocialMediaRepository(
         setGenerationProgress(
             GenerationProgress(textDone = 0, textTotal = null, isTextPhase = true)
         )
-        val drafts = try {
-            aiService.generateFeedPulse(
-                userProfile = user,
-                eligibleCharacters = eligiblePool,
+        return try {
+            generateDayFeed(
+                targetDay = null,
+                user = user,
+                eligiblePool = eligiblePool,
                 memory = memory,
                 photoGenMode = settings.photoGenMode
             )
@@ -1208,6 +1216,28 @@ class AiSocialMediaRepository(
             autosaveCurrentToActiveSlot()
             throw e
         }
+    }
+
+    /**
+     * Generates one day's AI feed: a Pulse batch plus its comment top-ups and
+     * background images. [targetDay] fills an already-open day (publishing a
+     * post); null opens the next day (the Pulse button). The caller owns the
+     * progress lifecycle; text already counted (the user's post and its
+     * reactions) is preserved and built upon.
+     */
+    private suspend fun generateDayFeed(
+        targetDay: Int?,
+        user: UserProfileEntity,
+        eligiblePool: MutableList<AiCharacterEntity>,
+        memory: AiMemory,
+        photoGenMode: PhotoGenMode
+    ): Int {
+        val drafts = aiService.generateFeedPulse(
+            userProfile = user,
+            eligibleCharacters = eligiblePool,
+            memory = memory,
+            photoGenMode = photoGenMode
+        )
         val baseTime = System.currentTimeMillis()
         val createdPosts = mutableListOf<SocialPostEntity>()
         val postAuthors = mutableMapOf<String, AiCharacterEntity>()
@@ -1295,8 +1325,9 @@ class AiSocialMediaRepository(
         if (createdPosts.isNotEmpty()) {
             // The whole batch is one new simulation day; opening it ends
             // the previous day (which may roll a proactive DM in the
-            // background, reacting to the ended day's content).
-            val newDay = beginNewDay()
+            // background, reacting to the ended day's content). A publish
+            // already opened its day, so fill that one instead.
+            val newDay = targetDay ?: beginNewDay()
             for (index in createdPosts.indices) {
                 createdPosts[index] = createdPosts[index].copy(dayIndex = newDay)
             }
@@ -1333,7 +1364,7 @@ class AiSocialMediaRepository(
 
         val generatingImagePosts =
             createdPosts.filter { it.imageStatus == ImageStatus.GENERATING.name }
-        val textDoneSoFar = createdPosts.size + createdComments.size
+        val textDoneSoFar = currentTextDone() + createdPosts.size + createdComments.size
         setGenerationProgress(
             GenerationProgress(
                 textDone = textDoneSoFar,
@@ -1525,7 +1556,8 @@ class AiSocialMediaRepository(
     suspend fun publishUserPost(
         textContent: String,
         attachedImageUri: Uri?,
-        trendingTag: String?
+        trendingTag: String?,
+        onPostSaved: suspend (generating: Boolean) -> Unit = {}
     ): PublishPostOutcome {
         val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
         val savedImagePath = attachedImageUri?.let { mediaStore.saveUri(it, "user_post") }
@@ -1547,8 +1579,9 @@ class AiSocialMediaRepository(
         )
         dao.upsertPost(post)
         // Persist the post itself before gathering AI reactions, so it
-        // reaches the slot even if reaction generation then fails (the
-        // ViewModel keeps the locally posted post in that case).
+        // reaches the slot even if generation then fails. The callback lets
+        // the UI close the composer and show the same progress card a Pulse
+        // uses while the rest of the day is generated.
         autosaveCurrentToActiveSlot()
 
         val settings = preferences.globalSettings.first()
@@ -1559,89 +1592,61 @@ class AiSocialMediaRepository(
         var resultSummary = ""
         var impactSummary = ""
         var rawImpacts: List<RelationshipImpact> = emptyList()
-        val collectedComments = mutableListOf<PostCommentEntity>()
+        var collectedComments: List<PostCommentEntity> = emptyList()
+        var generationError: String? = null
 
         if (settings.autoReactionsEnabled) {
-            val bitmap = mediaStore.loadBitmap(savedImagePath, maxDimension = 1024)
-            val batch = aiService.generatePostReactions(
-                userProfile = user,
-                eligibleCharacters = eligiblePool,
-                memory = memory,
-                postAuthorName = user.name,
-                postAuthorHandle = user.username,
-                post = post,
-                postBitmap = bitmap,
-                minComments = 6,
-                maxComments = 12
+            // Publishing fills the whole day like a Pulse: reactions to this
+            // post are the first request, then the day's other posts and
+            // comments. The user's post counts as the first completed item.
+            setGenerationProgress(
+                GenerationProgress(textDone = 1, textTotal = null, isTextPhase = true)
             )
-            resultSummary = batch.resultSummary
-            impactSummary = batch.impactSummary
-            rawImpacts = batch.relationshipImpacts
+        }
+        onPostSaved(settings.autoReactionsEnabled)
 
-            val latest = dao.getPostOnce(postId)
-            if (latest != null) {
-                dao.updatePost(latest.copy(likeCount = latest.likeCount + batch.extraLikes))
-            }
-            val now = System.currentTimeMillis()
-            val commentEntities = batch.comments.mapIndexedNotNull { idx, draft ->
-                val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
-                    ?: return@mapIndexedNotNull null
-                PostCommentEntity(
-                    id = "cmt_${UUID.randomUUID().toString().take(10)}",
-                    postId = postId,
-                    authorId = author.id,
-                    isUserAuthor = false,
-                    authorName = author.name,
-                    authorUsername = author.username,
-                    authorAvatarPath = author.avatarPath,
-                    textContent = draft.textContent,
-                    createdAt = now + idx * 900L,
+        if (settings.autoReactionsEnabled) {
+            try {
+                val reactions = generatePublishReactions(
+                    user = user,
+                    eligiblePool = eligiblePool,
+                    memory = memory,
+                    post = post,
+                    postBitmap = mediaStore.loadBitmap(savedImagePath, maxDimension = 1024),
                     dayIndex = newDay
                 )
+                resultSummary = reactions.resultSummary
+                impactSummary = reactions.impactSummary
+                rawImpacts = reactions.impacts
+                collectedComments = reactions.comments
+            } catch (e: CancellationException) {
+                setGenerationProgress(null)
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "AI reactions failed for post=$postId", e)
+                generationError = e.localizedMessage ?: "AI reactions failed."
             }
-            if (commentEntities.isNotEmpty()) {
-                dao.upsertComments(commentEntities)
-                collectedComments.addAll(commentEntities)
-            }
-            // Likes + first reactions are committed; save them before the
-            // possible top-up batch below can fail.
-            autosaveCurrentToActiveSlot()
 
-            if (commentEntities.size < 6) {
-                val neededMin = 6 - commentEntities.size
-                val neededMax = (10 - commentEntities.size).coerceAtLeast(neededMin)
-                val extraBatch = aiService.generatePostReactions(
-                    userProfile = user,
-                    eligibleCharacters = eligiblePool,
-                    memory = memory,
-                    postAuthorName = user.name,
-                    postAuthorHandle = user.username,
-                    post = post,
-                    postBitmap = null,
-                    minComments = neededMin,
-                    maxComments = neededMax,
-                    existingCommentTexts = commentEntities.map { it.textContent }
+            // Fill the rest of the same day even if the reactions request
+            // failed, so publishing never leaves a one-post day behind.
+            try {
+                generateDayFeed(
+                    targetDay = newDay,
+                    user = user,
+                    eligiblePool = eligiblePool,
+                    memory = loadAiMemory(),
+                    photoGenMode = settings.photoGenMode
                 )
-                val extraEntities = extraBatch.comments.take(neededMax).mapIndexedNotNull { idx, draft ->
-                    val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
-                        ?: return@mapIndexedNotNull null
-                    PostCommentEntity(
-                        id = "cmt_${UUID.randomUUID().toString().take(10)}",
-                        postId = postId,
-                        authorId = author.id,
-                        isUserAuthor = false,
-                        authorName = author.name,
-                        authorUsername = author.username,
-                        authorAvatarPath = author.avatarPath,
-                        textContent = draft.textContent,
-                        createdAt = System.currentTimeMillis() + (idx + 1) * 500L,
-                        dayIndex = newDay
-                    )
+            } catch (e: CancellationException) {
+                setGenerationProgress(null)
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Day feed generation failed for day=$newDay", e)
+                if (generationError == null) {
+                    generationError = e.localizedMessage
+                        ?: "Couldn't generate the rest of the day."
                 }
-                if (extraEntities.isNotEmpty()) {
-                    dao.upsertComments(extraEntities)
-                    collectedComments.addAll(extraEntities)
-                }
+                setGenerationProgress(null)
             }
         }
 
@@ -1694,7 +1699,118 @@ class AiSocialMediaRepository(
         return PublishPostOutcome(
             postId = postId,
             historyEntry = historyEntry,
-            bannerPreview = bannerText
+            bannerPreview = bannerText,
+            generationError = generationError
+        )
+    }
+
+    private data class PublishReactions(
+        val comments: List<PostCommentEntity>,
+        val resultSummary: String,
+        val impactSummary: String,
+        val impacts: List<RelationshipImpact>
+    )
+
+    /**
+     * The first AI request of a publish: likes and comments reacting to the
+     * user's own post. Returns the persisted comments plus the summaries and
+     * relationship impacts used by the post's history entry.
+     */
+    private suspend fun generatePublishReactions(
+        user: UserProfileEntity,
+        eligiblePool: MutableList<AiCharacterEntity>,
+        memory: AiMemory,
+        post: SocialPostEntity,
+        postBitmap: Bitmap?,
+        dayIndex: Int
+    ): PublishReactions {
+        val batch = aiService.generatePostReactions(
+            userProfile = user,
+            eligibleCharacters = eligiblePool,
+            memory = memory,
+            postAuthorName = user.name,
+            postAuthorHandle = user.username,
+            post = post,
+            postBitmap = postBitmap,
+            minComments = 6,
+            maxComments = 12
+        )
+        val latest = dao.getPostOnce(post.id)
+        if (latest != null) {
+            dao.updatePost(latest.copy(likeCount = latest.likeCount + batch.extraLikes))
+        }
+        val now = System.currentTimeMillis()
+        val commentEntities = batch.comments.mapIndexedNotNull { idx, draft ->
+            val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
+                ?: return@mapIndexedNotNull null
+            PostCommentEntity(
+                id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                postId = post.id,
+                authorId = author.id,
+                isUserAuthor = false,
+                authorName = author.name,
+                authorUsername = author.username,
+                authorAvatarPath = author.avatarPath,
+                textContent = draft.textContent,
+                createdAt = now + idx * 900L,
+                dayIndex = dayIndex
+            )
+        }
+        if (commentEntities.isNotEmpty()) {
+            dao.upsertComments(commentEntities)
+        }
+        updateGenerationProgress { progress ->
+            progress.copy(textDone = progress.textDone + commentEntities.size)
+        }
+        // Likes + first reactions are committed; save them before the
+        // possible top-up batch below can fail.
+        autosaveCurrentToActiveSlot()
+
+        val allComments = commentEntities.toMutableList()
+        if (commentEntities.size < 6) {
+            val neededMin = 6 - commentEntities.size
+            val neededMax = (10 - commentEntities.size).coerceAtLeast(neededMin)
+            val extraBatch = aiService.generatePostReactions(
+                userProfile = user,
+                eligibleCharacters = eligiblePool,
+                memory = memory,
+                postAuthorName = user.name,
+                postAuthorHandle = user.username,
+                post = post,
+                postBitmap = null,
+                minComments = neededMin,
+                maxComments = neededMax,
+                existingCommentTexts = commentEntities.map { it.textContent }
+            )
+            val extraEntities = extraBatch.comments.take(neededMax).mapIndexedNotNull { idx, draft ->
+                val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
+                    ?: return@mapIndexedNotNull null
+                PostCommentEntity(
+                    id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                    postId = post.id,
+                    authorId = author.id,
+                    isUserAuthor = false,
+                    authorName = author.name,
+                    authorUsername = author.username,
+                    authorAvatarPath = author.avatarPath,
+                    textContent = draft.textContent,
+                    createdAt = System.currentTimeMillis() + (idx + 1) * 500L,
+                    dayIndex = dayIndex
+                )
+            }
+            if (extraEntities.isNotEmpty()) {
+                dao.upsertComments(extraEntities)
+                allComments += extraEntities
+                updateGenerationProgress { progress ->
+                    progress.copy(textDone = progress.textDone + extraEntities.size)
+                }
+            }
+        }
+        return PublishReactions(
+            comments = allComments,
+            resultSummary = batch.resultSummary,
+            impactSummary = batch.impactSummary,
+            impacts = batch.relationshipImpacts
         )
     }
 

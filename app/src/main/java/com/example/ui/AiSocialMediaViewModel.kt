@@ -1288,11 +1288,30 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     ) {
         if (text.isBlank()) return
         viewModelScope.launch {
-            _composeTaskState.value = AiTaskState.Loading("Publishing & gathering AI reactions...")
+            _composeTaskState.value = AiTaskState.Loading("Publishing your post...")
+            var postSaved = false
             try {
-                val outcome = repository.publishUserPost(text, attachedImageUri, trendingTag)
-                _composeTaskState.value = AiTaskState.Idle
-                onPublished()
+                val outcome = repository.publishUserPost(text, attachedImageUri, trendingTag) { generating ->
+                    // The post is already saved: close the composer and show
+                    // the same feed progress card a Pulse uses while the
+                    // rest of the day is generated.
+                    postSaved = true
+                    _composeTaskState.value = AiTaskState.Idle
+                    onPublished()
+                    _feedTaskState.value = if (generating) {
+                        AiTaskState.Loading("Generating the rest of the day...")
+                    } else {
+                        AiTaskState.Idle
+                    }
+                }
+                if (postSaved) {
+                    _feedTaskState.value = outcome.generationError
+                        ?.let { AiTaskState.Error(it) }
+                        ?: AiTaskState.Idle
+                } else {
+                    _composeTaskState.value = AiTaskState.Idle
+                    onPublished()
+                }
                 showImpactBanner(
                     entryId = outcome.historyEntry.id,
                     badgeLabel = "Post Impact",
@@ -1303,10 +1322,17 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Publishing post or AI reaction failed", e)
-                _composeTaskState.value = AiTaskState.Error(
-                    e.localizedMessage ?: "Posted locally, but AI reactions failed."
-                )
-                onPublished()
+                if (postSaved) {
+                    _feedTaskState.value = AiTaskState.Error(
+                        e.localizedMessage
+                            ?: "Posted locally, but the rest of the day failed to generate."
+                    )
+                } else {
+                    _composeTaskState.value = AiTaskState.Error(
+                        e.localizedMessage ?: "Posted locally, but AI reactions failed."
+                    )
+                    onPublished()
+                }
             }
         }
     }
