@@ -13,6 +13,13 @@ data class WorkspaceSnapshot(
     val themeName: String
 )
 
+/** A consistent (single-transaction) read of the workspace and slot table,
+ *  used when building a backup payload. */
+data class BackupRows(
+    val workspace: WorkspaceSnapshot,
+    val saveSlots: List<SaveSlotEntity>
+)
+
 object SlotSnapshotCodec {
     fun encode(snapshot: WorkspaceSnapshot): String {
         val root = JSONObject()

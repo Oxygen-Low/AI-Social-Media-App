@@ -2,8 +2,10 @@ package com.example.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
@@ -13,13 +15,20 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ui.theme.AppThemeOption
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
-private val Context.aiSocialMediaDataStore: DataStore<Preferences> by preferencesDataStore(name = "ai_social_media_prefs")
+private val Context.aiSocialMediaDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "ai_social_media_prefs",
+    // A corrupt preferences file must not brick settings (or the API keys
+    // inside them): fall back to defaults instead of throwing on every read.
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 /**
  * Before the rebrand the app stored preferences as `persona_prefs`. Copy the
@@ -31,7 +40,15 @@ private fun migrateLegacyPreferencesFile(context: Context) {
     val target = File(dir, "ai_social_media_prefs.preferences_pb")
     val legacy = File(dir, "persona_prefs.preferences_pb")
     if (!target.exists() && legacy.exists()) {
-        legacy.copyTo(target)
+        // Copy via a temp file + rename: a kill mid-copy must not leave a
+        // partial target that blocks the migration forever.
+        val temp = File(dir, "ai_social_media_prefs.preferences_pb.migrating")
+        runCatching {
+            legacy.copyTo(temp, overwrite = true)
+            if (!temp.renameTo(target)) throw IOException("Could not finalize prefs migration")
+        }.onFailure {
+            temp.delete()
+        }
     }
 }
 
@@ -126,7 +143,43 @@ class PreferencesRepository(private val context: Context) {
         val POST_SUGGESTIONS = stringPreferencesKey("post_suggestions")
     }
 
-    val globalSettings: Flow<GlobalSettings> = context.aiSocialMediaDataStore.data.map { prefs ->
+    /** Expected value type for every known key ("s"/"b"/"i"/"l"/"f"/"set").
+     *  Backup restore only accepts these keys with these types: a crafted or
+     *  corrupt backup must not be able to write e.g. an Int into the theme key
+     *  (which would make every typed read throw forever). */
+    private val knownKeyTypes: Map<String, String> = mapOf(
+        Keys.THEME.name to "s",
+        Keys.ONBOARDED.name to "b",
+        Keys.ACTIVE_SLOT_ID.name to "s",
+        Keys.PHOTO_GEN_MODE.name to "s",
+        Keys.AUTO_REACTIONS.name to "b",
+        Keys.PROACTIVE_DMS.name to "b",
+        Keys.CONFIRM_SWITCH_SAVE.name to "b",
+        Keys.SHOW_TRENDING_TAGS.name to "b",
+        Keys.AUTO_CHECK_UPDATES.name to "b",
+        Keys.DISMISSED_UPDATE_VERSION_CODE.name to "i",
+        Keys.BEAVERNET_API_KEY.name to "s",
+        Keys.HORDE_API_KEY.name to "s",
+        Keys.LAST_INTERNAL_BACKUP_AT.name to "l",
+        Keys.POST_SUGGESTIONS.name to "s"
+    )
+
+    private fun BackupPreferenceValue.typeCode(): String = when (this) {
+        is BackupPreferenceValue.Str -> "s"
+        is BackupPreferenceValue.Bool -> "b"
+        is BackupPreferenceValue.IntVal -> "i"
+        is BackupPreferenceValue.LongVal -> "l"
+        is BackupPreferenceValue.FloatVal -> "f"
+        is BackupPreferenceValue.StringSetVal -> "set"
+    }
+
+    /** [aiSocialMediaDataStore] with IO failures mapped to defaults. */
+    private val preferencesData: Flow<Preferences> = context.aiSocialMediaDataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+
+    val globalSettings: Flow<GlobalSettings> = preferencesData.map { prefs ->
         val theme = AppThemeOption.entries.firstOrNull { it.name == prefs[Keys.THEME] }
             ?: AppThemeOption.MIDNIGHT
         val photoMode = PhotoGenMode.entries.firstOrNull { it.name == prefs[Keys.PHOTO_GEN_MODE] }
@@ -145,27 +198,27 @@ class PreferencesRepository(private val context: Context) {
     }
 
     /** Current BeaverNet key (read per AI request by SocialAiService). */
-    val beaverNetApiKey: Flow<String> = context.aiSocialMediaDataStore.data.map { prefs ->
+    val beaverNetApiKey: Flow<String> = preferencesData.map { prefs ->
         prefs[Keys.BEAVERNET_API_KEY].orEmpty()
     }
 
     /** Current AI Horde key (read per image request by SocialAiService). */
-    val hordeApiKey: Flow<String> = context.aiSocialMediaDataStore.data.map { prefs ->
+    val hordeApiKey: Flow<String> = preferencesData.map { prefs ->
         prefs[Keys.HORDE_API_KEY].orEmpty()
     }
 
     /** Version code of an update the user tapped "Later" on, so startup checks stay quiet about it. */
-    val lastDismissedUpdateVersionCode: Flow<Int> = context.aiSocialMediaDataStore.data.map { prefs ->
+    val lastDismissedUpdateVersionCode: Flow<Int> = preferencesData.map { prefs ->
         prefs[Keys.DISMISSED_UPDATE_VERSION_CODE] ?: 0
     }
 
     val activeTheme: Flow<AppThemeOption> = globalSettings.map { it.activeTheme }
 
-    val hasCompletedOnboarding: Flow<Boolean> = context.aiSocialMediaDataStore.data.map { prefs ->
+    val hasCompletedOnboarding: Flow<Boolean> = preferencesData.map { prefs ->
         prefs[Keys.ONBOARDED] ?: false
     }
 
-    val activeSlotId: Flow<String?> = context.aiSocialMediaDataStore.data.map { prefs ->
+    val activeSlotId: Flow<String?> = preferencesData.map { prefs ->
         prefs[Keys.ACTIVE_SLOT_ID]
     }
 
@@ -243,7 +296,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     /** When the last on-device safety backup was made (0 = never). */
-    val lastInternalBackupAt: Flow<Long> = context.aiSocialMediaDataStore.data.map { prefs ->
+    val lastInternalBackupAt: Flow<Long> = preferencesData.map { prefs ->
         prefs[Keys.LAST_INTERNAL_BACKUP_AT] ?: 0L
     }
 
@@ -254,7 +307,7 @@ class PreferencesRepository(private val context: Context) {
     }
 
     /** Cached daily post suggestions for the current slot/day (null when none). */
-    val postSuggestions: Flow<StoredPostSuggestions?> = context.aiSocialMediaDataStore.data.map { prefs ->
+    val postSuggestions: Flow<StoredPostSuggestions?> = preferencesData.map { prefs ->
         decodePostSuggestions(prefs[Keys.POST_SUGGESTIONS])
     }
 
@@ -273,7 +326,7 @@ class PreferencesRepository(private val context: Context) {
     /** Every stored preference as typed values, for inclusion in a backup
      *  archive (theme, settings, API keys, active slot, onboarding state). */
     suspend fun snapshotAll(): Map<String, BackupPreferenceValue> =
-        context.aiSocialMediaDataStore.data.first().asMap().mapNotNull { (key, value) ->
+        preferencesData.first().asMap().mapNotNull { (key, value) ->
             BackupPreferenceValue.fromAny(value)?.let { key.name to it }
         }.toMap()
 
@@ -284,6 +337,9 @@ class PreferencesRepository(private val context: Context) {
         context.aiSocialMediaDataStore.edit { prefs ->
             prefs.clear()
             values.forEach { (name, value) ->
+                // Drop unknown keys and type mismatches instead of poisoning
+                // the store (see knownKeyTypes).
+                if (knownKeyTypes[name] != value.typeCode()) return@forEach
                 when (value) {
                     is BackupPreferenceValue.Str ->
                         prefs[stringPreferencesKey(name)] = value.value

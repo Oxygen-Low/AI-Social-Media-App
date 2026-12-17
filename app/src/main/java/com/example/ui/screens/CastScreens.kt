@@ -41,6 +41,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -68,6 +70,7 @@ import com.example.ui.PostWithDetails
 import com.example.ui.components.CollapsibleLoreCard
 import com.example.ui.components.AiSocialMediaAvatar
 import com.example.ui.components.RelationshipMeterCompact
+import com.example.ui.components.UriSaver
 import com.example.ui.components.RelationshipProfileCard
 import com.example.ui.components.SocialPostCard
 import com.example.ui.theme.LocalAiSocialMediaColors
@@ -210,7 +213,9 @@ fun CharacterDetailScreen(
     onLikePost: (String) -> Unit,
     onRepost: (String) -> Unit,
     onRetryImage: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    errorMessage: String? = null,
+    onDismissError: () -> Unit = {}
 ) {
     val ext = LocalAiSocialMediaColors.current
     var showDeleteConfirm by rememberSaveable { mutableStateOf(false) }
@@ -267,6 +272,32 @@ fun CharacterDetailScreen(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    if (errorMessage != null) {
+                        item(key = "detail_error") {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(
+                                        start = 14.dp, top = 6.dp, bottom = 6.dp
+                                    ),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = onDismissError) {
+                                        Text("Dismiss")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     item(key = "hero_profile") {
                         Surface(
                             shape = MaterialTheme.shapes.large,
@@ -430,6 +461,7 @@ fun CharacterEditorSheet(
     existing: AiCharacterEntity?,
     portraitGenState: AiTaskState,
     generatedPortraitPath: String?,
+    isSaving: Boolean = false,
     onGeneratePortrait: (name: String, bio: String, loreDescription: String, visualHint: String) -> Unit,
     onSave: (
         existingId: String?,
@@ -450,7 +482,8 @@ fun CharacterEditorSheet(
         mutableStateOf(existing?.loreDescription ?: "")
     }
     var visualHint by rememberSaveable(existing?.id) { mutableStateOf("") }
-    var pickedUri by remember { mutableStateOf<Uri?>(null) }
+    // Saveable: rotating with a picked portrait must not silently drop it.
+    var pickedUri by rememberSaveable(stateSaver = UriSaver) { mutableStateOf<Uri?>(null) }
     var currentAvatarPath by rememberSaveable(existing?.id) {
         mutableStateOf(existing?.avatarPath)
     }
@@ -474,9 +507,18 @@ fun CharacterEditorSheet(
     }
 
     val isGenerating = portraitGenState is AiTaskState.Loading
+    val isBusy = isGenerating || isSaving
+    // Refuse the Hidden transition while busy, not just the dismiss callback:
+    // otherwise the sheet is already gone but the parent flag stays true, and
+    // re-tapping Edit (a no-op set to true) can never show it again.
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target -> !(isBusy && target == SheetValue.Hidden) }
+    )
 
     ModalBottomSheet(
-        onDismissRequest = { if (!isGenerating) onDismiss() },
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface
     ) {
         Column(
@@ -631,11 +673,19 @@ fun CharacterEditorSheet(
                         accentIndex
                     )
                 },
-                enabled = name.isNotBlank() && !isGenerating,
+                enabled = name.isNotBlank() && !isBusy,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("save_character_button")
             ) {
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
                 Text(if (existing == null) "Add to Cast" else "Save Character")
             }
         }

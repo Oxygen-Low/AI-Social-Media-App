@@ -196,6 +196,9 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
     val pendingBackupRestore by viewModel.pendingBackupRestore.collectAsStateWithLifecycle()
     val internalBackups by viewModel.internalBackups.collectAsStateWithLifecycle()
     val isResettingTimeline by viewModel.isResettingTimeline.collectAsStateWithLifecycle()
+    val historyError by viewModel.historyError.collectAsStateWithLifecycle()
+    val characterDetailError by viewModel.characterDetailError.collectAsStateWithLifecycle()
+    val savingCharacter by viewModel.savingCharacter.collectAsStateWithLifecycle()
     val generationProgress by viewModel.generationProgress.collectAsStateWithLifecycle()
     val imageQueuePositions by viewModel.imageQueuePositions.collectAsStateWithLifecycle()
     val currentDay by viewModel.currentDay.collectAsStateWithLifecycle()
@@ -428,7 +431,13 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                     }
 
                     composable(ROUTE_PROFILE) {
-                        val myPosts by viewModel.observeUserPosts()
+                        // remember() the Flow: these builders return a new
+                        // instance per call, and collectAsStateWithLifecycle
+                        // uses the Flow as a produceState key - a new one on
+                        // every recomposition would cancel the collection and
+                        // reset the value to empty.
+                        val myPostsFlow = remember { viewModel.observeUserPosts() }
+                        val myPosts by myPostsFlow
                             .collectAsStateWithLifecycle(initialValue = emptyList())
                         val latestSummary = remember(historyEntries) {
                             historyEntries.firstOrNull()?.entity?.impactSummary
@@ -475,6 +484,9 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             existingPostIds = existingPostIds,
                             highlightedEntryId = highlightId,
                             regeneratingHistoryId = regeneratingHistoryId,
+                            currentDay = currentDay,
+                            errorMessage = historyError,
+                            onDismissError = { viewModel.clearHistoryError() },
                             onBack = { navController.popBackStack() },
                             onOpenPost = { postId -> navController.navigate("thread/$postId") },
                             onRegenerateEventResponses = { entryId ->
@@ -560,7 +572,8 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                         arguments = listOf(navArgument("postId") { type = NavType.StringType })
                     ) { entry ->
                         val postId = entry.arguments?.getString("postId").orEmpty()
-                        val details by viewModel.observePostWithDetails(postId)
+                        val detailsFlow = remember(postId) { viewModel.observePostWithDetails(postId) }
+                        val details by detailsFlow
                             .collectAsStateWithLifecycle(initialValue = null)
                         ThreadScreen(
                             postDetails = details,
@@ -587,9 +600,11 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                         arguments = listOf(navArgument("characterId") { type = NavType.StringType })
                     ) { entry ->
                         val charId = entry.arguments?.getString("characterId").orEmpty()
-                        val character by viewModel.observeCharacter(charId)
+                        val characterFlow = remember(charId) { viewModel.observeCharacter(charId) }
+                        val character by characterFlow
                             .collectAsStateWithLifecycle(initialValue = null)
-                        val messages by viewModel.observeMessages(charId)
+                        val messagesFlow = remember(charId) { viewModel.observeMessages(charId) }
+                        val messages by messagesFlow
                             .collectAsStateWithLifecycle(initialValue = emptyList())
 
                         LaunchedEffect(charId, messages.size) {
@@ -616,9 +631,11 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                         arguments = listOf(navArgument("characterId") { type = NavType.StringType })
                     ) { entry ->
                         val charId = entry.arguments?.getString("characterId").orEmpty()
-                        val character by viewModel.observeCharacter(charId)
+                        val characterFlow = remember(charId) { viewModel.observeCharacter(charId) }
+                        val character by characterFlow
                             .collectAsStateWithLifecycle(initialValue = null)
-                        val charPosts by viewModel.observePostsByAuthor(charId)
+                        val charPostsFlow = remember(charId) { viewModel.observePostsByAuthor(charId) }
+                        val charPosts by charPostsFlow
                             .collectAsStateWithLifecycle(initialValue = emptyList())
 
                         CharacterDetailScreen(
@@ -645,7 +662,9 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             onOpenPost = { postId -> navController.navigate("thread/$postId") },
                             onLikePost = { viewModel.toggleLike(it) },
                             onRepost = { viewModel.toggleRepost(it) },
-                            onRetryImage = { viewModel.retryPostImage(it) }
+                            onRetryImage = { viewModel.retryPostImage(it) },
+                            errorMessage = characterDetailError,
+                            onDismissError = { viewModel.clearCharacterDetailError() }
                         )
                     }
                 }
@@ -711,6 +730,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
             existing = editingCharacter,
             portraitGenState = portraitGenState,
             generatedPortraitPath = generatedPortraitPath,
+            isSaving = savingCharacter,
             onGeneratePortrait = { name, bio, loreDescription, hint ->
                 viewModel.generateAiPortraitForCharacter(name, bio, loreDescription, hint)
             },

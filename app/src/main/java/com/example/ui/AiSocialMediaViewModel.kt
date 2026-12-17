@@ -168,11 +168,49 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     private val prefs = PreferencesRepository(application)
 
     // BeaverNet key-usage pause: while a generation is paused on this, the UI shows
-    // BeaverKeyIssueDialog; Save & Continue completes the deferred and the same
-    // request resumes, Cancel completes it exceptionally and stops the generation.
+    // BeaverKeyIssueDialog; Save & Continue completes the waiters and the same
+    // requests resume, Cancel completes them exceptionally and stops them.
+    // A *queue* of deferreds: several generations can run concurrently (pulse +
+    // DM), and a single shared slot would orphan the first waiter forever.
     private val _beaverKeyIssueMessage = MutableStateFlow<String?>(null)
     val beaverKeyIssueMessage = _beaverKeyIssueMessage.asStateFlow()
-    private var beaverKeyResumeDeferred: CompletableDeferred<Unit>? = null
+    private val beaverKeyWaiters = mutableListOf<CompletableDeferred<Unit>>()
+
+    // --- Generation job tracking ---------------------------------------------
+    // Long-running AI work started through launchGeneration() is cancelled on
+    // timeline switches/resets, and completions check the workspace epoch so a
+    // job that finished anyway can't resurrect state or write into a new slot.
+    private val generationJobs = mutableSetOf<Job>()
+
+    private fun launchGeneration(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit): Job {
+        val job = viewModelScope.launch(block = block)
+        synchronized(generationJobs) { generationJobs += job }
+        job.invokeOnCompletion {
+            synchronized(generationJobs) { generationJobs -= job }
+        }
+        return job
+    }
+
+    private fun cancelAllGenerations() {
+        val jobs = synchronized(generationJobs) { generationJobs.toList() }
+        jobs.forEach { it.cancel() }
+        // Cancelled jobs never reach their completion code, so the states they
+        // owned must be settled here or the UI would stay Loading forever.
+        _feedTaskState.value = AiTaskState.Idle
+        _composeTaskState.value = AiTaskState.Idle
+        _threadTaskState.value = AiTaskState.Idle
+        _chatTaskState.value = AiTaskState.Idle
+        _portraitGenState.value = AiTaskState.Idle
+        _streamingDmText.value = null
+        _eventModalState.value = EventModalState.Closed
+        _regeneratingHistoryId.value = null
+        _generatingTitleFor.value = null
+        _proactiveDmLoading.value = false
+        eventJob = null
+    }
+
+    /** Tracks the event-sheet generation so dismiss can cancel it. */
+    private var eventJob: Job? = null
 
     private val aiService = SocialAiService(
         beaverApiKeyProvider = { prefs.beaverNetApiKey.first() },
@@ -448,6 +486,26 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     private val _proactiveDmError = MutableStateFlow<String?>(null)
     val proactiveDmError: StateFlow<String?> = _proactiveDmError.asStateFlow()
 
+    // Errors from the History and Character screens are shown there (not on
+    // the Menu banner, which isn't composed while the user is on those screens).
+    private val _historyError = MutableStateFlow<String?>(null)
+    val historyError: StateFlow<String?> = _historyError.asStateFlow()
+
+    fun clearHistoryError() {
+        _historyError.value = null
+    }
+
+    private val _characterDetailError = MutableStateFlow<String?>(null)
+    val characterDetailError: StateFlow<String?> = _characterDetailError.asStateFlow()
+
+    fun clearCharacterDetailError() {
+        _characterDetailError.value = null
+    }
+
+    /** True while an avatar/character save is running (prevents double-submit). */
+    private val _savingCharacter = MutableStateFlow(false)
+    val savingCharacter: StateFlow<Boolean> = _savingCharacter.asStateFlow()
+
     /**
      * True while any AI generation is actively running: feed pulse, compose
      * reactions, thread/DM replies, portrait, event generate/resolve/
@@ -663,6 +721,10 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                         repository.saveCurrentToSlot(currentId)
                     }
                 }
+                // In-flight generations belong to the outgoing timeline: stop
+                // them before the workspace is replaced (their writes are also
+                // epoch-guarded in the repository).
+                cancelAllGenerations()
                 val loaded = repository.loadSlot(slotId)
                 resetFeedWindow()
                 _menuStatusMessage.value = "Loaded ${loaded.title}"
@@ -683,6 +745,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         onReady: () -> Unit = {}
     ) {
         viewModelScope.launch {
+            cancelAllGenerations()
             val slot = repository.startFreshInSlot(slotId, title, notes, universeDescription, mode)
             resetFeedWindow()
             _menuStatusMessage.value = "Started ${slot.title}"
@@ -698,6 +761,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         onCreated: () -> Unit = {}
     ) {
         viewModelScope.launch {
+            cancelAllGenerations()
             val slot = repository.createNewSlot(title, notes, universeDescription, mode)
             resetFeedWindow()
             _menuStatusMessage.value = "Created & loaded ${slot.title}"
@@ -750,6 +814,10 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         viewModelScope.launch {
             _isResettingTimeline.value = true
             try {
+                // Stop in-flight generations first: their completions would
+                // otherwise resurrect cleared state and write into the wiped
+                // timeline.
+                cancelAllGenerations()
                 val outcome = repository.resetCurrentTimeline()
                 // Drop in-memory views of the wiped timeline (none of these
                 // are persisted, so they would otherwise linger as ghosts).
@@ -882,30 +950,35 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
      */
     private suspend fun awaitBeaverKeyIssueResolution(message: String) {
         val deferred = CompletableDeferred<Unit>()
-        beaverKeyResumeDeferred = deferred
+        synchronized(beaverKeyWaiters) { beaverKeyWaiters += deferred }
         _beaverKeyIssueMessage.value = message
         try {
             deferred.await()
         } finally {
-            if (beaverKeyResumeDeferred === deferred) {
-                beaverKeyResumeDeferred = null
+            synchronized(beaverKeyWaiters) {
+                beaverKeyWaiters -= deferred
+                // Only clear the dialog once no other generation is waiting.
+                if (beaverKeyWaiters.isEmpty()) _beaverKeyIssueMessage.value = null
             }
-            _beaverKeyIssueMessage.value = null
         }
     }
 
-    /** Persists the (possibly corrected) key first, then resumes the paused request. */
+    /** Persists the (possibly corrected) key first, then resumes every paused request. */
     fun saveBeaverKeyAndResumeGeneration(apiKey: String) {
         viewModelScope.launch {
             repository.setBeaverNetApiKey(apiKey)
-            beaverKeyResumeDeferred?.complete(Unit)
+            val waiters = synchronized(beaverKeyWaiters) { beaverKeyWaiters.toList() }
+            waiters.forEach { it.complete(Unit) }
         }
     }
 
     fun cancelBeaverKeyIssue() {
-        beaverKeyResumeDeferred?.completeExceptionally(
-            IllegalStateException("Generation stopped: BeaverNet key check was cancelled.")
-        )
+        val waiters = synchronized(beaverKeyWaiters) { beaverKeyWaiters.toList() }
+        waiters.forEach {
+            it.completeExceptionally(
+                IllegalStateException("Generation stopped: BeaverNet key check was cancelled.")
+            )
+        }
     }
 
     // --- GitHub-release auto-update ------------------------------------------
@@ -1209,6 +1282,8 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             _isBackupBusy.value = true
             _backupStatusMessage.value = null
             try {
+                // In-flight generations belong to the pre-restore workspace.
+                cancelAllGenerations()
                 repository.restoreBackupFrom(pending.sourceFile)
                 if (!pending.fromInternalBackup) pending.sourceFile.delete()
                 _pendingBackupRestore.value = null
@@ -1230,6 +1305,9 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun cancelPendingBackupRestore() {
+        // While a restore runs, this zip is being read: deleting it would fail
+        // (or half-apply) the restore, so cancelling is ignored until it ends.
+        if (_isBackupBusy.value) return
         val pending = _pendingBackupRestore.value ?: return
         if (!pending.fromInternalBackup) pending.sourceFile.delete()
         _pendingBackupRestore.value = null
@@ -1331,10 +1409,12 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     fun simulateFeedPulse() {
         if (_feedTaskState.value is AiTaskState.Loading) return
-        viewModelScope.launch {
+        val startedEpoch = repository.currentWorkspaceEpoch()
+        launchGeneration {
             _feedTaskState.value = AiTaskState.Loading("Simulating universe activity...")
             try {
                 repository.simulateFeedPulse()
+                if (repository.currentWorkspaceEpoch() != startedEpoch) return@launchGeneration
                 _feedTaskState.value = AiTaskState.Idle
             } catch (e: CancellationException) {
                 throw e
@@ -1348,7 +1428,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun retryPostImage(postId: String) {
-        viewModelScope.launch {
+        launchGeneration {
             try {
                 repository.retryPostImageGeneration(postId)
             } catch (e: CancellationException) {
@@ -1384,7 +1464,12 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         onPublished: () -> Unit
     ) {
         if (text.isBlank()) return
-        viewModelScope.launch {
+        // If a Pulse already owns the feed progress card, publishing must not
+        // clobber it (that made the pulse look finished and re-enabled its
+        // button mid-run).
+        val feedOwnedElsewhere = _feedTaskState.value is AiTaskState.Loading
+        val startedEpoch = repository.currentWorkspaceEpoch()
+        launchGeneration {
             _composeTaskState.value = AiTaskState.Loading("Publishing your post...")
             var postSaved = false
             try {
@@ -1395,16 +1480,21 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                     postSaved = true
                     _composeTaskState.value = AiTaskState.Idle
                     onPublished()
-                    _feedTaskState.value = if (generating) {
-                        AiTaskState.Loading("Generating the rest of the day...")
-                    } else {
-                        AiTaskState.Idle
+                    if (!feedOwnedElsewhere) {
+                        _feedTaskState.value = if (generating) {
+                            AiTaskState.Loading("Generating the rest of the day...")
+                        } else {
+                            AiTaskState.Idle
+                        }
                     }
                 }
+                if (repository.currentWorkspaceEpoch() != startedEpoch) return@launchGeneration
                 if (postSaved) {
-                    _feedTaskState.value = outcome.generationError
-                        ?.let { AiTaskState.Error(it) }
-                        ?: AiTaskState.Idle
+                    if (!feedOwnedElsewhere) {
+                        _feedTaskState.value = outcome.generationError
+                            ?.let { AiTaskState.Error(it) }
+                            ?: AiTaskState.Idle
+                    }
                 } else {
                     _composeTaskState.value = AiTaskState.Idle
                     onPublished()
@@ -1420,15 +1510,18 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             } catch (e: Exception) {
                 Log.e(TAG, "Publishing post or AI reaction failed", e)
                 if (postSaved) {
-                    _feedTaskState.value = AiTaskState.Error(
-                        e.localizedMessage
-                            ?: "Posted locally, but the rest of the day failed to generate."
-                    )
+                    if (!feedOwnedElsewhere) {
+                        _feedTaskState.value = AiTaskState.Error(
+                            e.localizedMessage
+                                ?: "Posted locally, but the rest of the day failed to generate."
+                        )
+                    }
                 } else {
+                    // Keep the composer open with the draft and show the
+                    // error inside it; closing it silently lost both.
                     _composeTaskState.value = AiTaskState.Error(
-                        e.localizedMessage ?: "Posted locally, but AI reactions failed."
+                        e.localizedMessage ?: "Couldn't publish your post."
                     )
-                    onPublished()
                 }
             }
         }
@@ -1436,9 +1529,9 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     /** Opens the sheet on the type picker instead of generating immediately. */
     fun openEventTypeChooser() {
-        if (_eventModalState.value is EventModalState.GeneratingEvent ||
-            _eventModalState.value is EventModalState.Resolving
-        ) return
+        // Never clobber an in-progress generate/resolve/regenerate: its
+        // completion would then overwrite the picker.
+        if (_eventModalState.value.isActivelyGenerating()) return
         _eventModalState.value = EventModalState.ChoosingType(selected = lastEventCategory)
     }
 
@@ -1458,6 +1551,9 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         if (_eventModalState.value is EventModalState.GeneratingEvent ||
             _eventModalState.value is EventModalState.Resolving
         ) return
+        if (_eventModalState.value is EventModalState.Resolved &&
+            (_eventModalState.value as EventModalState.Resolved).isRegeneratingResponses
+        ) return
         val preserveDice = when (val cur = _eventModalState.value) {
             is EventModalState.Ready -> cur.diceRollEnabled
             is EventModalState.Resolved -> !cur.wasRolled
@@ -1469,9 +1565,14 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             else -> 12
         }
         _eventModalState.value = EventModalState.GeneratingEvent
-        viewModelScope.launch {
+        val startedEpoch = repository.currentWorkspaceEpoch()
+        eventJob = launchGeneration {
             try {
                 val draft = repository.generateRandomEvent(lastEventCategory)
+                // The sheet was dismissed (or the timeline switched) while
+                // the model ran: don't resurrect it.
+                if (repository.currentWorkspaceEpoch() != startedEpoch) return@launchGeneration
+                if (_eventModalState.value !is EventModalState.GeneratingEvent) return@launchGeneration
                 _eventModalState.value = EventModalState.Ready(
                     draft = draft,
                     selectedOptionIndex = 0,
@@ -1482,9 +1583,13 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Event generation failed", e)
-                _eventModalState.value = EventModalState.GenerationFailed(
-                    e.localizedMessage ?: "Couldn't generate a random event right now."
-                )
+                if (_eventModalState.value is EventModalState.GeneratingEvent) {
+                    _eventModalState.value = EventModalState.GenerationFailed(
+                        e.localizedMessage ?: "Couldn't generate a random event right now."
+                    )
+                }
+            } finally {
+                eventJob = null
             }
         }
     }
@@ -1516,13 +1621,16 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             diceRollEnabled = current.diceRollEnabled,
             chosenD20 = d20
         )
-        viewModelScope.launch {
+        val startedEpoch = repository.currentWorkspaceEpoch()
+        eventJob = launchGeneration {
             try {
                 val resolved = repository.resolveEventAndSave(
                     eventDraft = current.draft,
                     selectedOptionIndex = current.selectedOptionIndex,
                     d20Value = d20
                 )
+                if (repository.currentWorkspaceEpoch() != startedEpoch) return@launchGeneration
+                if (_eventModalState.value !is EventModalState.Resolving) return@launchGeneration
                 val display = resolved.entry.toDisplay()
                 _eventModalState.value = EventModalState.Resolved(
                     draft = current.draft,
@@ -1545,9 +1653,14 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Event resolution failed", e)
-                _eventModalState.value = current.copy(
-                    errorMessage = e.localizedMessage ?: "Couldn't resolve event outcome. Try again."
-                )
+                if (_eventModalState.value is EventModalState.Resolving) {
+                    _eventModalState.value = current.copy(
+                        errorMessage = e.localizedMessage
+                            ?: "Couldn't resolve event outcome. Try again."
+                    )
+                }
+            } finally {
+                eventJob = null
             }
         }
     }
@@ -1556,7 +1669,8 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         val current = _eventModalState.value as? EventModalState.Resolved ?: return
         if (current.isRegeneratingResponses) return
         _eventModalState.value = current.copy(isRegeneratingResponses = true, errorMessage = null)
-        viewModelScope.launch {
+        val startedEpoch = repository.currentWorkspaceEpoch()
+        eventJob = launchGeneration {
             try {
                 val entity = current.entry.entity
                 val resolved = repository.resolveEventAndSave(
@@ -1566,6 +1680,11 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                     existingHistoryId = entity.id,
                     previousResultDescription = entity.resultDescription
                 )
+                if (repository.currentWorkspaceEpoch() != startedEpoch) return@launchGeneration
+                val modal = _eventModalState.value
+                if (modal !is EventModalState.Resolved || !modal.isRegeneratingResponses) {
+                    return@launchGeneration
+                }
                 _eventModalState.value = EventModalState.Resolved(
                     draft = current.draft,
                     entry = resolved.entry.toDisplay(),
@@ -1583,10 +1702,15 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Regenerating event responses failed", e)
-                _eventModalState.value = current.copy(
-                    isRegeneratingResponses = false,
-                    errorMessage = e.localizedMessage ?: "Couldn't regenerate event responses."
-                )
+                val modal = _eventModalState.value
+                if (modal is EventModalState.Resolved && modal.isRegeneratingResponses) {
+                    _eventModalState.value = modal.copy(
+                        isRegeneratingResponses = false,
+                        errorMessage = e.localizedMessage ?: "Couldn't regenerate event responses."
+                    )
+                }
+            } finally {
+                eventJob = null
             }
         }
     }
@@ -1613,7 +1737,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "History event regeneration failed", e)
-                _menuStatusMessage.value = e.localizedMessage ?: "Couldn't regenerate responses."
+                _historyError.value = e.localizedMessage ?: "Couldn't regenerate responses."
             } finally {
                 _regeneratingHistoryId.value = null
             }
@@ -1622,6 +1746,12 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     fun dismissEventModal() {
         val closing = _eventModalState.value
+        // Swiping the sheet away mid-generation must stop that generation;
+        // otherwise it completes later and re-opens the sheet unprompted.
+        if (closing.isActivelyGenerating()) {
+            eventJob?.cancel()
+            eventJob = null
+        }
         _eventModalState.value = EventModalState.Closed
         closing.pendingEventPulseDay()?.let { dayIndex -> launchEventOutcomePulse(dayIndex) }
     }
@@ -1634,10 +1764,12 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
      */
     private fun launchEventOutcomePulse(dayIndex: Int) {
         if (_feedTaskState.value is AiTaskState.Loading) return
-        viewModelScope.launch {
+        val startedEpoch = repository.currentWorkspaceEpoch()
+        launchGeneration {
             _feedTaskState.value = AiTaskState.Loading("Simulating universe activity...")
             try {
                 repository.simulateFeedPulseForDay(dayIndex)
+                if (repository.currentWorkspaceEpoch() != startedEpoch) return@launchGeneration
                 _feedTaskState.value = AiTaskState.Idle
             } catch (e: CancellationException) {
                 throw e
@@ -1653,14 +1785,16 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     fun generateRelationshipTitleForType(characterId: String, titleType: RelationshipTitleType) {
         if (_generatingTitleFor.value != null) return
         _generatingTitleFor.value = characterId to titleType
-        viewModelScope.launch {
+        launchGeneration {
             try {
                 repository.generateRelationshipTitleForType(characterId, titleType)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Generating relationship title failed", e)
-                _menuStatusMessage.value = e.localizedMessage ?: "Couldn't generate title."
+                // Shown on the character screen that started it: the Menu
+                // banner is not composed there.
+                _characterDetailError.value = e.localizedMessage ?: "Couldn't generate title."
             } finally {
                 _generatingTitleFor.value = null
             }
@@ -1688,7 +1822,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     fun sendCommentReply(postId: String, replyText: String) {
         if (replyText.isBlank() || _threadTaskState.value is AiTaskState.Loading) return
-        viewModelScope.launch {
+        launchGeneration {
             _threadTaskState.value = AiTaskState.Loading("Waiting for AI reply...")
             try {
                 repository.sendCommentAndGenerateReply(postId, replyText)
@@ -1706,7 +1840,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
 
     fun sendDirectMessage(characterId: String, messageText: String) {
         if (messageText.isBlank() || _chatTaskState.value is AiTaskState.Loading) return
-        viewModelScope.launch {
+        launchGeneration {
             _chatTaskState.value = AiTaskState.Loading("Typing...")
             _streamingDmText.value = ""
             try {
@@ -1759,22 +1893,29 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         accentIndex: Int,
         onSaved: (AiCharacterEntity) -> Unit
     ) {
+        // A double tap would otherwise mint two characters (each call gets a
+        // fresh random id for a new character).
+        if (!_savingCharacter.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
-            val resolvedPath = if (pickedImageUri != null) {
-                repository.savePickedImage(pickedImageUri, "char_avatar") ?: currentAvatarPath
-            } else {
-                currentAvatarPath
+            try {
+                val resolvedPath = if (pickedImageUri != null) {
+                    repository.savePickedImage(pickedImageUri, "char_avatar") ?: currentAvatarPath
+                } else {
+                    currentAvatarPath
+                }
+                val saved = repository.upsertCharacter(
+                    existingId = existingId,
+                    name = name,
+                    username = username,
+                    bio = bio,
+                    loreDescription = loreDescription,
+                    avatarPath = resolvedPath,
+                    accentIndex = accentIndex
+                )
+                onSaved(saved)
+            } finally {
+                _savingCharacter.value = false
             }
-            val saved = repository.upsertCharacter(
-                existingId = existingId,
-                name = name,
-                username = username,
-                bio = bio,
-                loreDescription = loreDescription,
-                avatarPath = resolvedPath,
-                accentIndex = accentIndex
-            )
-            onSaved(saved)
         }
     }
 
@@ -1792,7 +1933,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         visualHint: String
     ) {
         if (_portraitGenState.value is AiTaskState.Loading) return
-        viewModelScope.launch {
+        launchGeneration {
             _portraitGenState.value = AiTaskState.Loading("Creating portrait (30-60s)...")
             try {
                 val path = repository.generateCharacterPortrait(

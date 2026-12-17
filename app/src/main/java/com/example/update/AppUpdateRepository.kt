@@ -10,6 +10,7 @@ import com.example.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -104,6 +105,8 @@ object AppUpdateRepository {
     private const val USER_AGENT = "AI-Social-Media-Android/${BuildConfig.VERSION_NAME}"
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
+    private const val CHANGELOG_BUDGET_MS = 60_000L
+    private const val MAX_EMPTY_SEGMENTS = 3
 
     /**
      * Returns the newest release if it is newer than the running app, else null.
@@ -124,7 +127,7 @@ object AppUpdateRepository {
      */
     suspend fun checkForUpdate(): AvailableUpdate? = withContext(Dispatchers.IO) {
         val latest = JSONObject(httpGetText(LATEST_RELEASE_API))
-        val tag = latest.optString("tag_name").trim()
+        val tag = latest.optCleanString("tag_name")
         if (tag.isBlank()) return@withContext null
 
         val assets = latest.optJSONArray("assets")
@@ -143,25 +146,30 @@ object AppUpdateRepository {
         if (updateJsonUrl != null) {
             val info = JSONObject(httpGetText(updateJsonUrl))
             val remoteVersionCode = info.optInt("versionCode", 0)
-            val remoteVersionName = info.optString("versionName").trim()
+            val remoteVersionName = info.optCleanString("versionName")
                 .ifBlank { tag.removePrefix("v") }
-            val apkUrl = info.optString("apkUrl").trim().ifBlank { assetUrlFromJson(info) }
-            if (apkUrl.isNotBlank() &&
-                isNewer(remoteVersionCode, BuildConfig.VERSION_CODE) &&
-                (remoteVersionCode > 0 ||
-                    compareVersionNames(remoteVersionName, BuildConfig.VERSION_NAME) > 0)
-            ) {
+            val apkUrl = info.optCleanString("apkUrl").ifBlank { assetUrlFromJson(info) }
+            // An explicit versionCode wins; without one, compare names. (The
+            // old expression ANDed isNewer with the name check, which made
+            // the name fallback dead code.)
+            val isNewerRelease = if (remoteVersionCode > 0) {
+                isNewer(remoteVersionCode, BuildConfig.VERSION_CODE)
+            } else {
+                compareVersionNames(remoteVersionName, BuildConfig.VERSION_NAME) > 0
+            }
+            if (apkUrl.isNotBlank() && isNewerRelease) {
                 return@withContext AvailableUpdate(
                     versionName = remoteVersionName,
                     versionCode = remoteVersionCode,
                     tag = tag,
                     apkUrl = apkUrl,
-                    apkName = sanitizeApkName(info.optString("apkName"), apkUrl),
-                    sha256 = info.optString("sha256").trim().takeIf { it.isNotBlank() },
+                    apkName = sanitizeApkName(info.optCleanString("apkName"), apkUrl),
+                    sha256 = info.optCleanString("sha256").takeIf { it.isNotBlank() },
                     commitsByVersion = loadCommitsByVersionSafely(BuildConfig.VERSION_NAME)
                 )
             }
-            return@withContext null
+            // Unusable/not-newer update.json: fall through to the tag+asset
+            // path below instead of reporting "no update".
         }
 
         // Fallback for releases published before update.json existed (or by hand).
@@ -203,14 +211,28 @@ object AppUpdateRepository {
      * rate-limited, a tag since deleted, ...) yields an empty list: the
      * changelog must never block the update itself.
      */
-    private fun loadCommitsByVersionSafely(
+    private suspend fun loadCommitsByVersionSafely(
         currentVersionName: String
     ): List<UpdateVersionCommits> =
         try {
-            val releases = parseReleaseRefs(httpGetText("$RELEASES_API?per_page=100"))
-            buildVersionCommits(releases, currentVersionName) { baseTag, headTag ->
-                fetchVersionSegmentCommits(baseTag, headTag)
-            }
+            // Overall budget: many same-commit tags on a slow network could
+            // otherwise delay the update offer for minutes (each request has
+            // its own 15s+30s timeouts). On timeout the update is still shown,
+            // just without (further) changelog.
+            withTimeoutOrNull(CHANGELOG_BUDGET_MS) {
+                val releases = parseReleaseRefs(httpGetText("$RELEASES_API?per_page=100"))
+                buildVersionCommits(releases, currentVersionName) { baseTag, headTag ->
+                    try {
+                        fetchVersionSegmentCommits(baseTag, headTag)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Keep the groups already fetched instead of
+                        // discarding the whole changelog for one failed call.
+                        emptyList()
+                    }
+                }
+            } ?: emptyList()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -243,7 +265,17 @@ object AppUpdateRepository {
         URLEncoder.encode(value, Charsets.UTF_8.name())
 
     private fun assetUrlFromJson(info: JSONObject): String =
-        info.optString("downloadUrl").trim().ifBlank { info.optString("url").trim() }
+        info.optCleanString("downloadUrl").ifBlank { info.optCleanString("url") }
+
+    /**
+     * Android's org.json returns the *string* "null" for JSON null, so a
+     * `"sha256": null` would otherwise pass isNotBlank() checks and later fail
+     * the checksum, or `"apkUrl": null` would become URL("null").
+     */
+    private fun JSONObject.optCleanString(name: String): String {
+        if (!has(name) || isNull(name)) return ""
+        return optString(name).trim().takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+    }
 
     /**
      * Downloads [update]'s APK into cacheDir/updates and verifies its SHA-256
@@ -260,26 +292,35 @@ object AppUpdateRepository {
         if (target.exists()) target.delete()
 
         val connection = openConnection(update.apkUrl)
-        connection.connect()
-        if (connection.responseCode !in 200..299) {
-            connection.disconnect()
-            throw IOException("Download failed (HTTP ${connection.responseCode}).")
-        }
-        val total = connection.contentLength.takeIf { it > 0 }?.toLong()
-        var downloaded = 0L
-        connection.inputStream.use { input ->
-            target.outputStream().use { output ->
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    output.write(buffer, 0, read)
-                    downloaded += read
-                    onProgress(total?.let { downloaded.toFloat() / it.toFloat() })
+        try {
+            connection.connect()
+            val code = connection.responseCode
+            if (code !in 200..299) throw IOException("Download failed (HTTP $code).")
+            val total = connection.contentLength.takeIf { it > 0 }?.toLong()
+            var read = 0L
+            connection.inputStream.use { input ->
+                target.outputStream().use { output ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        read += count
+                        onProgress(total?.let { read.toFloat() / it.toFloat() })
+                    }
                 }
             }
+            // A silently truncated download must not reach the installer
+            // (the checksum is absent on the tag+asset fallback path).
+            if (total != null && read != total) {
+                throw IOException("Download was incomplete ($read of $total bytes). Please try again.")
+            }
+        } catch (e: Exception) {
+            target.delete()
+            throw e
+        } finally {
+            connection.disconnect()
         }
-        connection.disconnect()
 
         val expectedSha = update.sha256
         if (!expectedSha.isNullOrBlank() &&
@@ -484,12 +525,19 @@ object AppUpdateRepository {
             .filter { compareVersionNames(it.value.versionName, currentVersionName) > 0 }
 
         var remaining = maxCommits
+        var emptySegments = 0
         val groups = mutableListOf<UpdateVersionCommits>()
         for ((index, release) in sinceCurrent.asReversed()) {
             if (remaining <= 0) break
             val baseTag = sorted.getOrNull(index - 1)?.tag
             val segment = fetchSegment(baseTag, release.tag)
-            if (segment.isEmpty()) continue
+            if (segment.isEmpty()) {
+                // Same-commit tags produce empty segments; don't walk forever.
+                emptySegments++
+                if (emptySegments >= MAX_EMPTY_SEGMENTS) break
+                continue
+            }
+            emptySegments = 0
             val shown = segment.asReversed().take(remaining)
             groups += UpdateVersionCommits(
                 versionName = release.versionName,
@@ -517,13 +565,16 @@ object AppUpdateRepository {
 
     private fun httpGetText(url: String): String {
         val connection = openConnection(url)
-        connection.setRequestProperty("Accept", "application/vnd.github+json")
-        val code = connection.responseCode
-        if (code !in 200..299) {
+        try {
+            connection.setRequestProperty("Accept", "application/vnd.github+json")
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                throw IOException("GitHub request failed (HTTP $code).")
+            }
+            return connection.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+        } finally {
             connection.disconnect()
-            throw IOException("GitHub request failed (HTTP $code).")
         }
-        return connection.inputStream.use { it.readBytes().toString(Charsets.UTF_8).also { connection.disconnect() } }
     }
 
     private fun openConnection(url: String): HttpURLConnection =

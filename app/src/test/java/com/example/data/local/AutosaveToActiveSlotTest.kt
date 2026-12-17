@@ -5,7 +5,9 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.SocialAiService
 import com.example.data.AiSocialMediaRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -153,6 +155,113 @@ class AutosaveToActiveSlotTest {
             val slot = dao.getSaveSlotOnce("slot_1")!!
             assertEquals("{}", slot.snapshotJson)
             assertEquals(222L, slot.updatedAt)
+        }
+    }
+
+    @Test
+    fun deletingActiveSlotDoesNotRepointAutosaveAtAnotherSlot() {
+        runBlocking {
+            seedWorld()
+            // More than 3 slots so the active one is deleted, not cleared.
+            for (n in 2..4) {
+                dao.upsertSaveSlot(
+                    SaveSlotEntity(
+                        id = "slot_$n", slotNumber = n, title = "Timeline $n",
+                        isEmpty = false, snapshotJson = "{}", updatedAt = 300L + n
+                    )
+                )
+            }
+            repository.deleteOrClearSlot("slot_1")
+
+            // No active slot: the open timeline stays live but autosave no-ops.
+            assertEquals(null, prefs.activeSlotId.first())
+            repository.toggleLikePost("post_1")
+            assertEquals("{}", dao.getSaveSlotOnce("slot_2")!!.snapshotJson)
+        }
+    }
+
+    @Test
+    fun concurrentLikeTogglesLoseNoTap() {
+        runBlocking {
+            seedWorld()
+            kotlinx.coroutines.coroutineScope {
+                repeat(10) {
+                    launch(Dispatchers.Default) { repository.toggleLikePost("post_1") }
+                }
+            }
+            // 10 toggles from (unliked, 3) = even count -> back to unliked, 3.
+            val post = dao.getPostOnce("post_1")!!
+            assertEquals(false, post.isLikedByUser)
+            assertEquals(3, post.likeCount)
+        }
+    }
+
+    @Test
+    fun loadingSlotFirstSavesUnsavedLiveDivergence() {
+        runBlocking {
+            seedWorld()
+            // A write that bypassed autosave (e.g. a swallowed autosave failure).
+            dao.upsertPost(
+                SocialPostEntity(
+                    id = "post_live_only", authorId = "char_1", isUserAuthor = false,
+                    textContent = "unsaved", createdAt = 2_000L
+                )
+            )
+            dao.upsertSaveSlot(
+                SaveSlotEntity(
+                    id = "slot_2", slotNumber = 2, title = "Other",
+                    isEmpty = false,
+                    snapshotJson = SlotSnapshotCodec.encode(
+                        WorkspaceSnapshot(
+                            userProfile = null, characters = emptyList(), posts = emptyList(),
+                            comments = emptyList(), messages = emptyList(), themeName = "MIDNIGHT"
+                        )
+                    )
+                )
+            )
+
+            repository.loadSlot("slot_2")
+
+            val saved = SlotSnapshotCodec.decode(dao.getSaveSlotOnce("slot_1")!!.snapshotJson)
+            assertTrue(saved.posts.any { it.id == "post_live_only" })
+        }
+    }
+
+    @Test
+    fun deletePostAlsoRemovesItsHistoryEntry() {
+        runBlocking {
+            seedWorld()
+            dao.upsertHistoryEntry(
+                HistoryEntryEntity(
+                    id = "hist_1", entryType = HistoryEntryType.USER_POST.name,
+                    title = "Post", description = "d", resultDescription = "r",
+                    impactSummary = "i", linkedPostId = "post_1"
+                )
+            )
+
+            repository.deletePost("post_1")
+
+            assertEquals(null, dao.getHistoryEntryOnce("hist_1"))
+            assertEquals(null, dao.getPostOnce("post_1"))
+        }
+    }
+
+    @Test
+    fun deleteCharacterAlsoRemovesCommentsOnItsPosts() {
+        runBlocking {
+            seedWorld()
+            dao.upsertComment(
+                PostCommentEntity(
+                    id = "cmt_1", postId = "post_1", authorId = "char_2",
+                    isUserAuthor = false, authorName = "Leo", authorUsername = "leo",
+                    textContent = "hi"
+                )
+            )
+
+            repository.deleteCharacter("char_1")
+
+            assertEquals(emptyList<PostCommentEntity>(), dao.getCommentsForPostOnce("post_1"))
+            assertEquals(null, dao.getCharacterOnce("char_1"))
         }
     }
 

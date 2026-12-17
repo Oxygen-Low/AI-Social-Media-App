@@ -5,9 +5,13 @@ import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlin.coroutines.coroutineContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -161,16 +165,26 @@ object BeaverNetModels {
                 queueLength = entryQueueLength,
                 full = entry.optBoolean("full", false)
             )
-            val models = entry.optJSONArray("models") ?: continue
+            val models = entry.optJSONArray("models")
+            if (models == null || models.length() == 0) {
+                // Entry-level-only payload: keep its model name when busy.
+                val name = entry.optString("model").trim()
+                if (entryBusy && name.isNotBlank()) busy += queueMatchKey(name)
+                continue
+            }
             for (j in 0 until models.length()) {
                 val model = models.optJSONObject(j) ?: continue
                 val name = model.optString("model").trim()
                 if (name.isBlank()) continue
+                val modelQueueLength = maxOf(
+                    optIntOrZero(model, "queueLength"),
+                    model.optJSONArray("queue")?.length() ?: 0
+                )
                 val modelBusy = isQueueBusy(
                     waitingForSlot = optIntOrZero(model, "waitingForSlot"),
                     activeCount = optIntOrZero(model, "activeCount"),
-                    queueLength = 0,
-                    full = false
+                    queueLength = modelQueueLength,
+                    full = model.optBoolean("full", false)
                 )
                 if (entryBusy || modelBusy) busy += queueMatchKey(name)
             }
@@ -273,7 +287,11 @@ class BeaverNetClient(
     private val unavailableUntilMs = mutableMapOf<String, Long>()
 
     private val inFlightLock = Any()
-    private val inFlightModels = mutableSetOf<String>()
+    private val inFlightModels = mutableMapOf<String, Int>()
+
+    /** Serializes key-issue pauses: the handler is single-shot in the UI, so
+     *  two concurrent requests pausing at once would orphan one waiter. */
+    private val keyPauseMutex = Mutex()
 
     suspend fun completeJson(
         system: String,
@@ -295,7 +313,7 @@ class BeaverNetClient(
             if (key.isBlank()) {
                 if (pausesLeft > 0) {
                     pausesLeft--
-                    keyIssuePauseHandler(MISSING_KEY_MESSAGE)
+                    pauseForKeyIssue(MISSING_KEY_MESSAGE)
                     continue
                 }
                 throw MissingBeaverApiKeyException()
@@ -325,13 +343,27 @@ class BeaverNetClient(
                 // queue that started on the model we just picked must not
                 // slow this request down, so skip down the list instead.
                 if (!forceQueueAttempt && isQueueBusyNow(model)) continue
+                // Reserve atomically: a concurrent request that passed the
+                // queue check too takes the next model, not this upstream.
+                if (!tryMarkInFlight(model)) continue
                 attemptedAnyModel = true
-                markInFlight(model)
                 try {
                     val content = withTimeout(ATTEMPT_TIMEOUT_MS) {
                         postChatCompletion(model, key, messages, imageBitmap, maxTokens)
                     }
-                    return extractJsonObject(content)
+                    val json = extractJsonObject(content)
+                    // The envelope parsed, but the inner content must also be
+                    // JSON: otherwise every downstream JSONObject(...) throws
+                    // and no other model is tried.
+                    try {
+                        JSONObject(json)
+                    } catch (jsonError: Exception) {
+                        throw BeaverHttpException(
+                            BeaverErrorKind.TRANSIENT, 200, null,
+                            "model returned non-JSON content"
+                        )
+                    }
+                    return json
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: BeaverHttpException) {
@@ -341,7 +373,7 @@ class BeaverNetClient(
                         BeaverErrorKind.KEY_OR_QUOTA -> {
                             if (pausesLeft > 0) {
                                 pausesLeft--
-                                keyIssuePauseHandler(keyIssueMessage(e.httpCode))
+                                pauseForKeyIssue(keyIssueMessage(e.httpCode))
                                 retryAfterPause = true
                                 break
                             }
@@ -355,8 +387,21 @@ class BeaverNetClient(
                             markUnavailable(model, e.retryAfterSeconds ?: 30L)
                         BeaverErrorKind.BLOCKED_BY_PROVIDER ->
                             markUnavailable(model, e.retryAfterSeconds ?: 60L)
-                        BeaverErrorKind.BAD_REQUEST ->
-                            markUnavailable(model, e.retryAfterSeconds ?: 300L)
+                        BeaverErrorKind.BAD_REQUEST -> {
+                            if (e.httpCode == 404 || e.httpCode == 410) {
+                                // The model itself is gone: cool it down, next model.
+                                markUnavailable(model, e.retryAfterSeconds ?: 300L)
+                            } else {
+                                // 400/422: this request is bad (too long,
+                                // unsupported content). The same payload would
+                                // fail on every model, so don't poison them all.
+                                throw BeaverNetException(
+                                    "BeaverNet rejected this request (HTTP ${e.httpCode}). " +
+                                        "It may be too long or contain unsupported content.",
+                                    e
+                                )
+                            }
+                        }
                         BeaverErrorKind.TRANSIENT -> Unit
                     }
                 } catch (e: Exception) {
@@ -406,7 +451,7 @@ class BeaverNetClient(
             if (key.isBlank()) {
                 if (pausesLeft > 0) {
                     pausesLeft--
-                    keyIssuePauseHandler(MISSING_KEY_MESSAGE)
+                    pauseForKeyIssue(MISSING_KEY_MESSAGE)
                     continue
                 }
                 throw MissingBeaverApiKeyException()
@@ -431,17 +476,27 @@ class BeaverNetClient(
                 // Fresh queue check right before this attempt is sent (see
                 // completeJson); after streaming starts we never restart.
                 if (!forceQueueAttempt && isQueueBusyNow(model)) continue
+                if (!tryMarkInFlight(model)) continue
                 attemptedAnyModel = true
                 val buffer = StringBuilder()
                 var receivedDelta = false
-                markInFlight(model)
                 try {
                     withTimeout(ATTEMPT_TIMEOUT_MS) {
                         streamChatCompletion(model, key, messages) { delta ->
                             receivedDelta = true
                             buffer.append(delta)
-                            onPartial(buffer.toString())
+                            // Cap the per-delta full-buffer snapshots: copying
+                            // the whole reply on every token is O(n²) and
+                            // unbounded for a runaway reply.
+                            if (buffer.length <= MAX_STREAM_SNAPSHOT_CHARS) {
+                                onPartial(buffer.toString())
+                            }
                         }
+                    }
+                    if (!receivedDelta) {
+                        throw BeaverHttpException(
+                            BeaverErrorKind.TRANSIENT, 200, null, "stream returned no content"
+                        )
                     }
                     return buffer.toString().trim()
                 } catch (e: CancellationException) {
@@ -459,7 +514,7 @@ class BeaverNetClient(
                             }
                             if (pausesLeft > 0) {
                                 pausesLeft--
-                                keyIssuePauseHandler(keyIssueMessage(e.httpCode))
+                                pauseForKeyIssue(keyIssueMessage(e.httpCode))
                                 retryAfterPause = true
                                 break
                             }
@@ -475,8 +530,18 @@ class BeaverNetClient(
                             if (!receivedDelta) markUnavailable(model, e.retryAfterSeconds ?: 30L)
                         BeaverErrorKind.BLOCKED_BY_PROVIDER ->
                             if (!receivedDelta) markUnavailable(model, e.retryAfterSeconds ?: 60L)
-                        BeaverErrorKind.BAD_REQUEST ->
-                            if (!receivedDelta) markUnavailable(model, e.retryAfterSeconds ?: 300L)
+                        BeaverErrorKind.BAD_REQUEST -> {
+                            if (!receivedDelta && (e.httpCode == 404 || e.httpCode == 410)) {
+                                markUnavailable(model, e.retryAfterSeconds ?: 300L)
+                            } else if (!receivedDelta) {
+                                // Request-specific 400/422: don't poison other models.
+                                throw BeaverNetException(
+                                    "BeaverNet rejected this request (HTTP ${e.httpCode}). " +
+                                        "It may be too long or contain unsupported content.",
+                                    e
+                                )
+                            }
+                        }
                         BeaverErrorKind.TRANSIENT -> Unit
                     }
                     if (receivedDelta) throw aggregateFailure(failures)
@@ -519,16 +584,28 @@ class BeaverNetClient(
         unavailableUntilMs.toMap()
     }
 
-    private fun markInFlight(model: String) {
-        synchronized(inFlightLock) { inFlightModels += model }
+    /** Atomically reserves [model] if this client has nothing in flight on
+     *  it. Reserving before the queue check closes the check-then-mark race
+     *  between two concurrent requests. */
+    private fun tryMarkInFlight(model: String): Boolean = synchronized(inFlightLock) {
+        if ((inFlightModels[model] ?: 0) > 0) return false
+        inFlightModels[model] = 1
+        true
     }
 
     private fun clearInFlight(model: String) {
-        synchronized(inFlightLock) { inFlightModels -= model }
+        synchronized(inFlightLock) {
+            val remaining = (inFlightModels[model] ?: 1) - 1
+            if (remaining <= 0) inFlightModels.remove(model) else inFlightModels[model] = remaining
+        }
     }
 
     private fun inFlightSnapshot(): Set<String> = synchronized(inFlightLock) {
-        inFlightModels.toSet()
+        inFlightModels.keys.toSet()
+    }
+
+    private suspend fun pauseForKeyIssue(message: String) {
+        keyPauseMutex.withLock { keyIssuePauseHandler(message) }
     }
 
     // --- Errors -----------------------------------------------------------------
@@ -634,34 +711,43 @@ class BeaverNetClient(
             put("response_format", JSONObject().put("type", "json_object"))
         }
         val connection = openConnection(CHAT_COMPLETIONS_URL, bearerKey = key)
-        connection.doOutput = true
-        connection.setRequestProperty("Content-Type", "application/json")
-        connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        connection.connect()
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            val errorBody = readErrorBody(connection)
-            val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
-            connection.disconnect()
-            throw BeaverHttpException(
-                classifyBeaverError(code, errorBody, retryAfter), code, retryAfter
-            )
+        // Cancellation (attempt timeout, user leaving) must interrupt a thread
+        // parked in a blocking socket read: disconnecting closes the socket.
+        val cancellationHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            // Cancelled or timed out: close the socket so a blocked read returns.
+            if (cause != null) runCatching { connection.disconnect() }
         }
-        val text = readBody(connection)
-        connection.disconnect()
-        val root = JSONObject(text)
-        val choice = root.optJSONArray("choices")?.optJSONObject(0)
-        // Reasoning models can return content:null (reasoning ate the token
-        // budget); opt() avoids org.json turning that into the string "null".
-        val content = (choice?.optJSONObject("message")?.opt("content") as? String).orEmpty()
-        if (content.isBlank()) {
-            val finishReason = choice?.optString("finish_reason").orEmpty()
-            throw BeaverHttpException(
-                BeaverErrorKind.TRANSIENT, code, null,
-                "empty content (finish_reason=$finishReason)"
-            )
+        try {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            connection.connect()
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                val errorBody = readErrorBody(connection)
+                val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+                throw BeaverHttpException(
+                    classifyBeaverError(code, errorBody, retryAfter), code, retryAfter
+                )
+            }
+            val text = readBody(connection)
+            val root = JSONObject(text)
+            val choice = root.optJSONArray("choices")?.optJSONObject(0)
+            // Reasoning models can return content:null (reasoning ate the token
+            // budget); opt() avoids org.json turning that into the string "null".
+            val content = (choice?.optJSONObject("message")?.opt("content") as? String).orEmpty()
+            if (content.isBlank()) {
+                val finishReason = choice?.optString("finish_reason").orEmpty()
+                throw BeaverHttpException(
+                    BeaverErrorKind.TRANSIENT, code, null,
+                    "empty content (finish_reason=$finishReason)"
+                )
+            }
+            content
+        } finally {
+            cancellationHandle?.dispose()
+            runCatching { connection.disconnect() }
         }
-        content
     }
 
     // Blocking socket IO: must not run on the caller's (main) dispatcher, or
@@ -676,49 +762,77 @@ class BeaverNetClient(
             put("model", model)
             put("messages", buildMessages(messages, null))
             put("stream", true)
+            // Bound the reply: context fitting reserved this much output.
+            put("max_tokens", STREAM_OUTPUT_RESERVE_TOKENS)
             // Ask BeaverNet to report queue position as SSE comments while waiting.
             // (No response_format here: chat replies are plain text, not JSON.)
         }
         val connection = openConnection(CHAT_COMPLETIONS_URL, bearerKey = key)
-        connection.doOutput = true
-        connection.setRequestProperty("Content-Type", "application/json")
-        connection.setRequestProperty("Accept", "text/event-stream")
-        connection.setRequestProperty("X-Queue-Updates", "1")
-        connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        connection.connect()
-        val code = connection.responseCode
-        if (code !in 200..299) {
-            val errorBody = readErrorBody(connection)
-            val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
-            connection.disconnect()
-            throw BeaverHttpException(
-                classifyBeaverError(code, errorBody, retryAfter), code, retryAfter
-            )
+        // Cancellation must interrupt a blocked read (see postChatCompletion).
+        val cancellationHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            // Cancelled or timed out: close the socket so a blocked read returns.
+            if (cause != null) runCatching { connection.disconnect() }
         }
-        connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                val current = line.orEmpty()
-                if (!current.startsWith("data:")) continue // ": queue N ..." comments land here
-                val payload = current.removePrefix("data:").trim()
-                if (payload == "[DONE]" || payload.isEmpty()) break
-                val event = runCatching { JSONObject(payload) }.getOrNull() ?: continue
-                val error = event.optJSONObject("error")
-                if (error != null) {
-                    val errorCode = error.optInt("code", 500)
-                    val retryAfter = error.optLong("retry_after", 0L).takeIf { it > 0 }
-                    throw BeaverHttpException(
-                        classifyBeaverError(errorCode, error.toString(), retryAfter),
-                        errorCode,
-                        retryAfter
-                    )
-                }
-                val delta = (event.optJSONArray("choices")?.optJSONObject(0)
-                    ?.optJSONObject("delta")?.opt("content") as? String).orEmpty()
-                if (delta.isNotEmpty()) onDelta(delta)
+        try {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setRequestProperty("Accept", "text/event-stream")
+            connection.setRequestProperty("X-Queue-Updates", "1")
+            connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            connection.connect()
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                val errorBody = readErrorBody(connection)
+                val retryAfter = connection.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+                throw BeaverHttpException(
+                    classifyBeaverError(code, errorBody, retryAfter), code, retryAfter
+                )
             }
+            var sawTerminal = false
+            var sawDelta = false
+            connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val current = line.orEmpty()
+                    if (!current.startsWith("data:")) continue // ": queue N ..." comments land here
+                    val payload = current.removePrefix("data:").trim()
+                    if (payload == "[DONE]") {
+                        sawTerminal = true
+                        break
+                    }
+                    if (payload.isEmpty()) continue
+                    val event = runCatching { JSONObject(payload) }.getOrNull() ?: continue
+                    val error = event.optJSONObject("error")
+                    if (error != null) {
+                        val errorCode = error.optInt("code", 500)
+                        val retryAfter = error.optLong("retry_after", 0L).takeIf { it > 0 }
+                        throw BeaverHttpException(
+                            classifyBeaverError(errorCode, error.toString(), retryAfter),
+                            errorCode,
+                            retryAfter
+                        )
+                    }
+                    val choice = event.optJSONArray("choices")?.optJSONObject(0)
+                    if (!choice?.optString("finish_reason").isNullOrBlank()) sawTerminal = true
+                    val delta = (choice?.optJSONObject("delta")?.opt("content") as? String).orEmpty()
+                    if (delta.isNotEmpty()) {
+                        sawDelta = true
+                        onDelta(delta)
+                    }
+                }
+            }
+            // EOF without [DONE]/finish_reason is a truncated reply, not a
+            // success: surface it so the caller can fall back or report it.
+            if (!sawTerminal) {
+                throw BeaverHttpException(
+                    BeaverErrorKind.TRANSIENT, code, null,
+                    if (sawDelta) "stream ended before completion" else "empty stream"
+                )
+            }
+        } finally {
+            cancellationHandle?.dispose()
+            runCatching { connection.disconnect() }
         }
-        connection.disconnect()
     }
 
     private fun buildMessages(
@@ -750,7 +864,11 @@ class BeaverNetClient(
 
     private fun encodeJpegBase64(bitmap: Bitmap): String {
         val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        // A failed/recycled-bitmap encode would send an empty image and get a
+        // 400 that then looks like a bad request for the whole payload.
+        if (bitmap.isRecycled || !bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)) {
+            throw BeaverNetException("Could not encode the attached image.")
+        }
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 
@@ -789,6 +907,7 @@ class BeaverNetClient(
         const val QUEUE_TIMEOUT_MS = 5_000
         const val MAX_KEY_PAUSES_PER_REQUEST = 2
         const val STREAM_OUTPUT_RESERVE_TOKENS = 2048
+        const val MAX_STREAM_SNAPSHOT_CHARS = 100_000
         const val DEFAULT_MODEL_COOLDOWN_SEC = 60L
         const val MISSING_KEY_MESSAGE =
             "No BeaverNet API key has been entered yet, and text generation needs one. " +

@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.UserProfileEntity
 import com.example.ui.PostWithDetails
 import com.example.ui.components.CollapsibleLoreCard
+import com.example.ui.components.UriSaver
 import com.example.ui.components.AiSocialMediaAvatar
 import com.example.ui.components.SocialPostCard
 import com.example.ui.theme.AppThemeOption
@@ -347,7 +348,8 @@ private fun UserProfileEditorSheet(
     var username by rememberSaveable { mutableStateOf(userProfile?.username ?: "") }
     var bio by rememberSaveable { mutableStateOf(userProfile?.bio ?: "") }
     var loreDescription by rememberSaveable { mutableStateOf(userProfile?.loreDescription ?: "") }
-    var pickedUri by remember { mutableStateOf<Uri?>(null) }
+    // Saveable: a rotation must not drop the picked avatar while text survives.
+    var pickedUri by rememberSaveable(stateSaver = UriSaver) { mutableStateOf<Uri?>(null) }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()

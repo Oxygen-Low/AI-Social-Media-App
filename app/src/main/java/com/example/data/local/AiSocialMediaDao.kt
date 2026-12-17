@@ -117,6 +117,47 @@ interface AiSocialMediaDao {
     @Update
     suspend fun updatePost(post: SocialPostEntity)
 
+    /**
+     * Atomic like toggle: flip [SocialPostEntity.isLikedByUser] and adjust
+     * [SocialPostEntity.likeCount] in one statement, so a double-tap (two
+     * coroutines) can never read the same pre-toggle row twice and lose a tap.
+     */
+    @Query(
+        "UPDATE social_posts SET " +
+            "isLikedByUser = CASE WHEN isLikedByUser = 0 THEN 1 ELSE 0 END, " +
+            "likeCount = CASE WHEN isLikedByUser = 0 THEN likeCount + 1 " +
+            "ELSE MAX(likeCount - 1, 0) END " +
+            "WHERE id = :postId"
+    )
+    suspend fun toggleLikePost(postId: String)
+
+    /** Atomic repost toggle, same rationale as [toggleLikePost]. */
+    @Query(
+        "UPDATE social_posts SET " +
+            "isRepostedByUser = CASE WHEN isRepostedByUser = 0 THEN 1 ELSE 0 END, " +
+            "repostCount = CASE WHEN isRepostedByUser = 0 THEN repostCount + 1 " +
+            "ELSE MAX(repostCount - 1, 0) END " +
+            "WHERE id = :postId"
+    )
+    suspend fun toggleRepostPost(postId: String)
+
+    /** Atomic like-count increment (AI reaction likes on a user post). */
+    @Query("UPDATE social_posts SET likeCount = likeCount + :delta WHERE id = :postId")
+    suspend fun addLikeCount(postId: String, delta: Int)
+
+    /**
+     * Marks every post left in GENERATING (process killed or generation
+     * cancelled before it could record FAILED) as FAILED, so the UI offers
+     * its retry instead of an endless shimmer. Called on startup paths and
+     * after every workspace replace.
+     */
+    @Query(
+        "UPDATE social_posts SET imageStatus = 'FAILED', " +
+            "imageError = 'Image generation was interrupted. Tap retry to try again.' " +
+            "WHERE imageStatus = 'GENERATING'"
+    )
+    suspend fun failStuckGeneratingPosts()
+
     @Query("DELETE FROM social_posts WHERE id = :postId")
     suspend fun deletePostById(postId: String)
 
@@ -151,6 +192,12 @@ interface AiSocialMediaDao {
 
     @Query("DELETE FROM post_comments WHERE postId = :postId")
     suspend fun deleteCommentsForPost(postId: String)
+
+    @Query(
+        "DELETE FROM post_comments WHERE postId IN " +
+            "(SELECT id FROM social_posts WHERE authorId = :authorId)"
+    )
+    suspend fun deleteCommentsOnPostsByAuthor(authorId: String)
 
     @Query("DELETE FROM post_comments")
     suspend fun clearAllComments()
@@ -236,6 +283,77 @@ interface AiSocialMediaDao {
 
     @Query("DELETE FROM history_entries")
     suspend fun clearAllHistoryEntries()
+
+    /** Deletes a post with everything that only exists because of it. */
+    @Transaction
+    suspend fun deletePostCascade(postId: String) {
+        deleteCommentsForPost(postId)
+        deleteHistoryEntryByPostId(postId)
+        deletePostById(postId)
+    }
+
+    /** Deletes a character with its authored posts, those posts' comments
+     *  and its DM thread, atomically. */
+    @Transaction
+    suspend fun deleteCharacterCascade(characterId: String) {
+        deleteCommentsOnPostsByAuthor(characterId)
+        deletePostsByCharacter(characterId)
+        deleteMessagesForCharacter(characterId)
+        deleteCharacterById(characterId)
+    }
+
+    /** Applies the legacy day-index backfill to all four tables atomically,
+     *  so a process death can never leave posts re-dated but history/
+     *  comments/messages still on Day 1 (which the maxDay guard would then
+     *  make permanent). */
+    @Transaction
+    suspend fun applyLegacyDayBackfill(
+        posts: List<SocialPostEntity>,
+        history: List<HistoryEntryEntity>,
+        comments: List<PostCommentEntity>,
+        messages: List<DirectMessageEntity>
+    ) {
+        if (posts.isNotEmpty()) upsertPosts(posts)
+        if (history.isNotEmpty()) upsertHistoryEntries(history)
+        if (comments.isNotEmpty()) upsertComments(comments)
+        if (messages.isNotEmpty()) upsertMessages(messages)
+    }
+
+    /** Restores a workspace and the slot table in one transaction. */
+    @Transaction
+    suspend fun replaceWorkspaceAndSlots(snapshot: WorkspaceSnapshot, slots: List<SaveSlotEntity>) {
+        replaceWorkspace(snapshot)
+        replaceAllSaveSlots(slots)
+    }
+
+    /** Resolves an event: reverts old deltas, applies new impacts and writes
+     *  the history entry atomically, so a crash can never leave reverted
+     *  scores without the entry that records them. */
+    @Transaction
+    suspend fun applyEventResolution(
+        revertedCharacters: List<AiCharacterEntity>,
+        impactedCharacters: List<AiCharacterEntity>,
+        entry: HistoryEntryEntity
+    ) {
+        if (revertedCharacters.isNotEmpty()) upsertCharacters(revertedCharacters)
+        if (impactedCharacters.isNotEmpty()) upsertCharacters(impactedCharacters)
+        upsertHistoryEntry(entry)
+    }
+
+    /** One consistent read of the live workspace + slots for a backup. */
+    @Transaction
+    suspend fun captureBackupRows(themeName: String): BackupRows = BackupRows(
+        workspace = WorkspaceSnapshot(
+            userProfile = getUserProfileOnce(),
+            characters = getAllCharactersOnce(),
+            posts = getAllPostsOnce(),
+            comments = getAllCommentsOnce(),
+            messages = getAllMessagesOnce(),
+            historyEntries = getAllHistoryEntriesOnce(),
+            themeName = themeName
+        ),
+        saveSlots = getAllSaveSlotsOnce()
+    )
 
     @Transaction
     suspend fun replaceWorkspace(snapshot: WorkspaceSnapshot) {

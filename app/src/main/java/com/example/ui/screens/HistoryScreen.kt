@@ -82,10 +82,13 @@ fun HistoryScreen(
     existingPostIds: Set<String>,
     highlightedEntryId: String?,
     regeneratingHistoryId: String?,
+    currentDay: Int,
     onBack: () -> Unit,
     onOpenPost: (String) -> Unit,
     onRegenerateEventResponses: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    errorMessage: String? = null,
+    onDismissError: () -> Unit = {}
 ) {
     val ext = LocalAiSocialMediaColors.current
     var filter by rememberSaveable { mutableStateOf(HistoryFilter.ALL) }
@@ -111,9 +114,9 @@ fun HistoryScreen(
         filtered.groupBy { it.entity.dayIndex }
             .toSortedMap(compareByDescending { it })
     }
-    val currentDayLabel = remember(filtered) {
-        filtered.maxOfOrNull { it.entity.dayIndex } ?: 1
-    }
+    // The real current day, not the newest *filtered* entry: with a filter
+    // (or a day without entries) the newest shown entry is not "Today".
+    val currentDayLabel = currentDay
 
     LaunchedEffect(highlightedEntryId, grouped) {
         if (!highlightedEntryId.isNullOrBlank()) {
@@ -168,6 +171,30 @@ fun HistoryScreen(
                     .fillMaxSize()
                     .widthIn(max = 640.dp)
             ) {
+                if (errorMessage != null) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 14.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onDismissError) {
+                                Text("Dismiss")
+                            }
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

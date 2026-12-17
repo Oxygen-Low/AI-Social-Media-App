@@ -38,6 +38,13 @@ object DatabaseSnapshots {
     fun snapshotBeforeMigration(context: Context): File? {
         val dbFile = context.getDatabasePath(DATABASE_FILE_NAME)
         if (!dbFile.exists()) return null
+        // Cheap common-case check: with no pending WAL frames the header's
+        // user_version is authoritative, so an up-to-date database is
+        // skipped without opening it (this runs on every cold start).
+        val wal = File(dbFile.path + "-wal")
+        if (!(wal.exists() && wal.length() > 0) && readHeaderVersion(dbFile) == CURRENT_DB_VERSION) {
+            return null
+        }
         val oldVersion = readVersionAndCheckpoint(dbFile) ?: return null
         if (oldVersion == CURRENT_DB_VERSION) return null
 
@@ -54,7 +61,7 @@ object DatabaseSnapshots {
                     runCatching { sidecar.copyTo(File(dest.path + suffix), overwrite = true) }
                 }
             }
-            pruneBackups(backupDir(context), prefix = "pre-migration-", keep = MAX_PRE_MIGRATION_SNAPSHOTS)
+            prunePreMigrationSnapshots(backupDir(context), keep = MAX_PRE_MIGRATION_SNAPSHOTS)
             Log.i(
                 SNAPSHOT_TAG,
                 "Snapshotted database v$oldVersion before migration to v$CURRENT_DB_VERSION: ${dest.name}"
@@ -66,6 +73,58 @@ object DatabaseSnapshots {
             null
         }
     }
+
+    /**
+     * Reads the SQLite `user_version` straight from the file header (offset
+     * 60, big-endian). Only meaningful when no WAL frames are pending; null
+     * when the file is missing/short/not a SQLite database.
+     */
+    private fun readHeaderVersion(dbFile: File): Int? = runCatching {
+        dbFile.inputStream().use { input ->
+            val header = ByteArray(100)
+            var read = 0
+            while (read < header.size) {
+                val n = input.read(header, read, header.size - read)
+                if (n <= 0) return@use null
+                read += n
+            }
+            val magic = String(header, 0, 16, Charsets.ISO_8859_1)
+            if (magic != "SQLite format 3\u0000") return@use null
+            ((header[60].toInt() and 0xFF) shl 24) or
+                ((header[61].toInt() and 0xFF) shl 16) or
+                ((header[62].toInt() and 0xFF) shl 8) or
+                (header[63].toInt() and 0xFF)
+        }
+    }.getOrNull()
+
+    /**
+     * Prunes pre-migration snapshots by snapshot (a `.db` plus its WAL/SHM/
+     * journal sidecars), keeping the [keep] newest databases. The shared
+     * [pruneBackups] counts files, which would let 2–3 sidecars exhaust the
+     * whole budget and could delete a `.db` while keeping its sidecars.
+     */
+    private fun prunePreMigrationSnapshots(dir: File, keep: Int) {
+        val dbs = dir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith("pre-migration-") && it.name.endsWith(".db") }
+            ?.sortedWith(
+                compareByDescending<File> { it.lastModified() }.thenByDescending { it.name }
+            )
+            ?: return
+        val keptNames = dbs.take(keep).map { it.name }.toSet()
+        dbs.drop(keep).forEach { db ->
+            runCatching { db.delete() }
+            SIDECAR_SUFFIXES.forEach { suffix -> runCatching { File(db.path + suffix).delete() } }
+        }
+        // Orphan sidecars left by earlier (file-count based) pruning runs.
+        dir.listFiles()?.forEach { file ->
+            if (!file.isFile || !file.name.startsWith("pre-migration-")) return@forEach
+            if (file.name.endsWith(".db")) return@forEach
+            val base = SIDECAR_SUFFIXES.fold(file.name) { name, suffix -> name.removeSuffix(suffix) }
+            if (base !in keptNames) runCatching { file.delete() }
+        }
+    }
+
+    private val SIDECAR_SUFFIXES = listOf("-wal", "-shm", "-journal")
 
     private fun readVersionAndCheckpoint(dbFile: File): Int? = try {
         SQLiteDatabase.openDatabase(

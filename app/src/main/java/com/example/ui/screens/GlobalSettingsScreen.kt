@@ -48,10 +48,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -554,11 +557,21 @@ fun GlobalSettingsScreen(
 
                 // Provider API keys (BeaverNet text = required, AI Horde images = optional)
                 item(key = "api_keys") {
-                    var beaverKey by remember(settings.beaverNetApiKey) {
-                        mutableStateOf(settings.beaverNetApiKey)
+                    // Seeded once, NOT keyed on the persisted value: writes are
+                    // async, so a lagging DataStore echo would recreate the
+                    // field mid-typing and discard newer characters (or store
+                    // a hybrid key from queued writes).
+                    var beaverKey by rememberSaveable { mutableStateOf(settings.beaverNetApiKey) }
+                    var hordeKey by rememberSaveable { mutableStateOf(settings.hordeApiKey) }
+                    var beaverFocused by remember { mutableStateOf(false) }
+                    var hordeFocused by remember { mutableStateOf(false) }
+                    // External changes (e.g. a backup restore) apply only while
+                    // the field isn't being edited.
+                    LaunchedEffect(settings.beaverNetApiKey) {
+                        if (!beaverFocused) beaverKey = settings.beaverNetApiKey
                     }
-                    var hordeKey by remember(settings.hordeApiKey) {
-                        mutableStateOf(settings.hordeApiKey)
+                    LaunchedEffect(settings.hordeApiKey) {
+                        if (!hordeFocused) hordeKey = settings.hordeApiKey
                     }
                     Surface(
                         shape = MaterialTheme.shapes.large,
@@ -597,6 +610,7 @@ fun GlobalSettingsScreen(
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .onFocusChanged { beaverFocused = it.isFocused }
                                     .testTag("beaver_api_key_field")
                             )
 
@@ -619,6 +633,7 @@ fun GlobalSettingsScreen(
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .onFocusChanged { hordeFocused = it.isFocused }
                                     .testTag("horde_api_key_field")
                             )
                         }
@@ -641,7 +656,9 @@ fun GlobalSettingsScreen(
         val versionText = manifest.appVersionName.takeIf { it.isNotBlank() }
             ?.let { " (app version $it)" }.orEmpty()
         AlertDialog(
-            onDismissRequest = onCancelRestoreBackup,
+            // Back/outside-tap must not cancel while the restore is running:
+            // the cancel path deletes the pending zip the restore is reading.
+            onDismissRequest = { if (!isBackupBusy) onCancelRestoreBackup() },
             title = { Text("Restore this backup?") },
             text = {
                 Text(

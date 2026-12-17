@@ -699,7 +699,7 @@ class SocialAiService(
     private fun relationshipDescriptor(c: AiCharacterEntity): String {
         if (!c.isUserCreated) return ""
         val signed = if (c.relationshipScore > 0) "+${c.relationshipScore}" else "${c.relationshipScore}"
-        return ", relationshipWithUser=\"${softenDashes(c.relationshipTitle)}\" (score=$signed/100)"
+        return ", relationshipWithUser=\"${promptField(softenDashes(c.relationshipTitle))}\" (score=$signed/100)"
     }
 
     private fun loreDescriptor(lore: String): String {
@@ -717,10 +717,18 @@ class SocialAiService(
     private fun extractMentionHandles(text: String): List<String> {
         return MENTION_HANDLE_REGEX
             .findAll(text)
-            .map { it.groupValues[1] }
+            // Trailing sentence punctuation ("@alice.") is not part of the
+            // handle; other mention helpers already trim it.
+            .map { it.groupValues[1].trimEnd('.') }
             .distinctBy { it.lowercase() }
             .toList()
     }
+
+    /** Makes free text safe to interpolate inside a quoted prompt field:
+     *  a newline or a quote in a bio/title would otherwise break the field
+     *  delimiters (or fabricate id="..."-shaped text). */
+    private fun promptField(value: String): String =
+        value.replace("\r", " ").replace("\n", " ").replace("\"", "'")
 
     suspend fun generateFeedPulse(
         userProfile: UserProfileEntity,
@@ -739,7 +747,7 @@ class SocialAiService(
                 appendLine("USER-MADE / MAIN CAST (aim for 6 to 12 comments on their posts):")
                 mainCast.forEach { c ->
                     val tag = if (c.isUserCreated) "USER-CREATED" else "Starter Cast"
-                    appendLine("- [$tag] id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"${relationshipDescriptor(c)}")
+                    appendLine("- [$tag] id=\"${c.id}\", name=\"${promptField(c.name)}\", username=\"@${c.username}\", bio=\"${promptField(c.bio)}\", description=\"${descriptionDescriptor(c)}\"${relationshipDescriptor(c)}")
                 }
             } else {
                 appendLine("USER-MADE / MAIN CAST: (None yet)")
@@ -747,7 +755,7 @@ class SocialAiService(
             if (newsOutlets.isNotEmpty()) {
                 appendLine("NEWS ACCOUNTS (post realistic universe & timeline news; aim for 6 to 12 comments):")
                 newsOutlets.forEach { c ->
-                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"")
+                    appendLine("- id=\"${c.id}\", name=\"${promptField(c.name)}\", username=\"@${c.username}\", bio=\"${promptField(c.bio)}\", description=\"${descriptionDescriptor(c)}\"")
                 }
             } else {
                 appendLine("NEWS ACCOUNTS: (None yet. Create a realistic news outlet with newAccount + isNewsOutlet=true!)")
@@ -755,7 +763,7 @@ class SocialAiService(
             if (autoRegulars.isNotEmpty()) {
                 appendLine("RECURRING COMMUNITY ACCOUNTS (auto-generated locals; aim for 2 to 5 comments on their posts):")
                 autoRegulars.forEach { c ->
-                    appendLine("- id=\"${c.id}\", name=\"${c.name}\", username=\"@${c.username}\", bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"")
+                    appendLine("- id=\"${c.id}\", name=\"${promptField(c.name)}\", username=\"@${c.username}\", bio=\"${promptField(c.bio)}\", description=\"${descriptionDescriptor(c)}\"")
                 }
             }
         }.trimEnd()
@@ -807,7 +815,10 @@ class SocialAiService(
         }
 
         val root = JSONObject(jsonText)
-        val postsArr = root.getJSONArray("posts")
+        val postsArr = root.optJSONArray("posts")
+            ?: throw IllegalStateException(
+                "Model returned an unusable shape (no posts array) while generating feed posts."
+            )
         val validIds = eligibleCharacters.map { it.id }.toSet()
         val results = mutableListOf<GeneratedPostDraft>()
         // Cross-post guard: one pulse should not repeat the same comment format
@@ -815,11 +826,15 @@ class SocialAiService(
         val usedCommentTexts = mutableListOf<String>()
 
         for (i in 0 until postsArr.length()) {
-            val item = postsArr.getJSONObject(i)
+            // Skip malformed elements instead of throwing away every good
+            // post that was parsed before (and after) this one.
+            val item = postsArr.optJSONObject(i) ?: continue
             val rawId = item.optString("characterId", "").trim()
                 .takeIf { it.isNotBlank() && it != "null" && it in validIds }
             val autoSpec = if (rawId == null) parseAutoAccount(item.optJSONObject("newAccount")) else null
-            val resolvedId = rawId ?: if (autoSpec == null) eligibleCharacters.getOrNull(i % eligibleCharacters.size.coerceAtLeast(1))?.id else null
+            // If neither resolves, skip: never re-attribute the text to a
+            // random account (it was written for someone else).
+            val resolvedId = rawId
             if (resolvedId == null && autoSpec == null) continue
 
             val text = stripNonCustomMentions(
@@ -859,7 +874,8 @@ class SocialAiService(
             val parsedComments = mutableListOf<GeneratedCommentDraft>()
             if (commentsArr != null) {
                 for (cIdx in 0 until commentsArr.length()) {
-                    parseCommentDraft(commentsArr.getJSONObject(cIdx), validIds)?.let {
+                    val commentObj = commentsArr.optJSONObject(cIdx) ?: continue
+                    parseCommentDraft(commentObj, validIds)?.let {
                         parsedComments.add(it)
                     }
                 }
@@ -1073,13 +1089,17 @@ class SocialAiService(
 
         val root = JSONObject(jsonText)
         val extraLikes = root.optInt("extraLikes", 18).coerceIn(3, 120)
-        val commentsArr = root.getJSONArray("comments")
+        val commentsArr = root.optJSONArray("comments")
+            ?: throw IllegalStateException(
+                "Model returned an unusable shape (no comments array) while generating reactions."
+            )
         val validIds = eligibleCharacters.map { it.id }.toSet()
         val userCreatedIds = userCreatedList.map { it.id }.toSet()
         val comments = mutableListOf<GeneratedCommentDraft>()
 
         for (i in 0 until commentsArr.length()) {
-            parseCommentDraft(commentsArr.getJSONObject(i), validIds)?.let {
+            val commentObj = commentsArr.optJSONObject(i) ?: continue
+            parseCommentDraft(commentObj, validIds)?.let {
                 comments.add(it)
             }
         }
@@ -1140,9 +1160,12 @@ class SocialAiService(
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val charId = obj.optString("characterId", "").trim()
-                if (charId.isBlank() || charId !in userCreatedIds || !seenIds.add(charId)) continue
+                if (charId.isBlank() || charId !in userCreatedIds || charId in seenIds) continue
                 val rawThought = obj.optString("thought", "").trim()
+                // Validate BEFORE claiming the dedup slot: an empty first impact
+                // must not make a later valid one for the same character drop.
                 if (rawThought.isBlank() || rawThought == "null") continue
+                seenIds.add(charId)
                 val thought = generatedProse(
                     rawThought,
                     MAX_SUMMARY_SENTENCES,
@@ -1551,12 +1574,14 @@ class SocialAiService(
 
         if (jsonText.isBlank()) return ThreadReplyResult(emptyList(), emptyList())
         val root = JSONObject(jsonText)
-        val commentsArr = root.getJSONArray("comments")
+        val commentsArr = root.optJSONArray("comments")
+            ?: return ThreadReplyResult(emptyList(), emptyList())
         val validIds = eligibleCharacters.map { it.id }.toSet()
         val replies = mutableListOf<GeneratedCommentDraft>()
 
         for (i in 0 until commentsArr.length()) {
-            parseCommentDraft(commentsArr.getJSONObject(i), validIds)?.let {
+            val commentObj = commentsArr.optJSONObject(i) ?: continue
+            parseCommentDraft(commentObj, validIds)?.let {
                 replies.add(it)
             }
         }
@@ -1565,10 +1590,25 @@ class SocialAiService(
             existingTexts = existingComments.map { it.textContent },
             maxComments = 2
         )
+        // Same sanitization the reactions and event paths apply: these fields
+        // are stored in history/memory verbatim.
         val impacts = parseRelationshipImpacts(
             root.optJSONArray("relationshipImpacts"),
             userCreatedList.map { it.id }.toSet()
-        )
+        ).map { impact ->
+            impact.copy(
+                thought = stripNonCustomMentions(
+                    impact.thought,
+                    eligibleCharacters,
+                    allowedHandles = setOf(userProfile.username)
+                ),
+                newTitle = stripNonCustomMentions(
+                    impact.newTitle,
+                    eligibleCharacters,
+                    allowedHandles = setOf(userProfile.username)
+                )
+            )
+        }
         return ThreadReplyResult(replies = distinctReplies, relationshipImpacts = impacts)
     }
 
@@ -1598,10 +1638,17 @@ class SocialAiService(
             maxTokens = 256
         )
 
-        val parsed = runCatching {
-            JSONObject(jsonText).optString("title", "").trim()
-        }.getOrDefault("").ifBlank { jsonText.trim().trim('"') }
-        return softenDashes(parsed.takeIf { it.isNotBlank() && it != "null" } ?: titleType.label)
+        val parsedJson = runCatching { JSONObject(jsonText) }.getOrNull()
+        val parsed = if (parsedJson != null) {
+            // Parsed but blank title -> the requested archetype, never the
+            // raw JSON payload as a "title".
+            parsedJson.optString("title", "").trim()
+        } else {
+            jsonText.trim().trim('"')
+        }
+        return softenDashes(
+            parsed.takeIf { it.isNotBlank() && it != "null" }?.take(60) ?: titleType.label
+        )
     }
 
     suspend fun streamDirectMessageReply(
@@ -1617,7 +1664,11 @@ class SocialAiService(
         val privateMemoryBlock = memory.renderPrivateDm(
             character = character,
             budget = AiMemoryBudget.DEEP,
-            recentMessagesKeptAsTurns = recentMessages.size.coerceAtMost(16)
+            // The live transcript below shows the last 16 of these plus the
+            // current user message (appended separately, and already saved to
+            // the DB before memory was loaded). Excluding one more than the
+            // transcript keeps the archive from repeating its boundary message.
+            recentMessagesKeptAsTurns = recentMessages.size.coerceAtMost(16) + 1
         )
         val relationshipBlock = if (character.isUserCreated) {
             val signed = if (character.relationshipScore > 0) "+${character.relationshipScore}" else "${character.relationshipScore}"
@@ -1714,7 +1765,7 @@ class SocialAiService(
                 c.isAutoGenerated -> "Community Regular"
                 else -> "Starter Cast"
             }
-            "- [$kind] id=\"${c.id}\", name=\"${c.name}\" (@${c.username}), bio=\"${c.bio}\", description=\"${descriptionDescriptor(c)}\"${relationshipDescriptor(c)}"
+            "- [$kind] id=\"${c.id}\", name=\"${promptField(c.name)}\" (@${c.username}), bio=\"${promptField(c.bio)}\", description=\"${descriptionDescriptor(c)}\"${relationshipDescriptor(c)}"
         }
 
         val prompt = """
@@ -1756,8 +1807,17 @@ class SocialAiService(
 
         val root = JSONObject(jsonText)
         val validIds = shuffledCandidates.map { it.id }.toSet()
-        val chosenId = root.optString("characterId", "").trim()
-            .takeIf { it in validIds } ?: shuffledCandidates.first().id
+        val requestedId = root.optString("characterId", "").trim()
+        val chosenId = when {
+            requestedId in validIds -> requestedId
+            // The model omitted the id: any candidate is as good as another.
+            requestedId.isBlank() || requestedId == "null" -> shuffledCandidates.first().id
+            // It named someone we never offered: sending the message as a
+            // different person would be wrong, so fail instead.
+            else -> throw IllegalStateException(
+                "Model chose an unknown account for the proactive DM."
+            )
+        }
         val messageText = softenDashes(root.optString("messageText", "").trim())
         if (messageText.isBlank() || messageText == "null") {
             throw IllegalStateException("Model returned an empty proactive DM message.")

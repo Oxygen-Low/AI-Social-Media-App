@@ -91,7 +91,12 @@ fun ThreadScreen(
     var replyValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(""))
     }
-    var replyingToComment by remember { mutableStateOf<PostCommentEntity?>(null) }
+    // Keep only the id in saveable state; the comment itself is re-derived
+    // from the thread so rotation doesn't lose the reply target.
+    var replyingToCommentId by rememberSaveable { mutableStateOf<String?>(null) }
+    val replyingToComment = remember(replyingToCommentId, postDetails) {
+        postDetails?.comments?.firstOrNull { it.id == replyingToCommentId }
+    }
     val replyFocusRequester = remember { FocusRequester() }
     val isSending = threadTaskState is AiTaskState.Loading
 
@@ -194,7 +199,7 @@ fun ThreadScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                     IconButton(
-                                        onClick = { replyingToComment = null },
+                                        onClick = { replyingToCommentId = null },
                                         modifier = Modifier.size(28.dp)
                                     ) {
                                         Icon(
@@ -229,7 +234,7 @@ fun ThreadScreen(
                                     val trimmed = replyValue.text.trim()
                                     if (trimmed.isNotEmpty()) {
                                         replyValue = TextFieldValue("")
-                                        replyingToComment = null
+                                        replyingToCommentId = null
                                         onSendReply(trimmed)
                                     }
                                 },
@@ -405,7 +410,7 @@ fun ThreadScreen(
                                                             current = replyValue,
                                                             targetUsername = comment.authorUsername
                                                         )
-                                                        replyingToComment = comment
+                                                        replyingToCommentId = comment.id
                                                         replyFocusRequester.requestFocus()
                                                     }
                                                     .padding(horizontal = 8.dp, vertical = 6.dp)

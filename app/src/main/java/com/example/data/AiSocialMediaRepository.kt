@@ -55,12 +55,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.OutputStream
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 private const val TAG = "AiSocialMediaRepository"
@@ -123,6 +122,25 @@ class AiSocialMediaRepository(
      */
     private val slotSaveMutex = Mutex()
     private val postSuggestionsMutex = Mutex()
+
+    /**
+     * Bumped whenever the live workspace is replaced (slot load/fresh/
+     * restore/reset). Long-running AI operations capture it at start and skip
+     * their writes if it changed meanwhile, so a slot switch mid-generation
+     * can never write the previous slot's results into the new one.
+     */
+    private val workspaceEpoch = AtomicLong(0)
+
+    /** Current workspace epoch (see [workspaceEpoch]); the ViewModel uses it
+     *  to discard completions of generations started before a slot switch. */
+    fun currentWorkspaceEpoch(): Long = workspaceEpoch.get()
+
+    private fun bumpWorkspaceEpoch() {
+        workspaceEpoch.incrementAndGet()
+    }
+
+    private fun epochUnchanged(startedEpoch: Long): Boolean =
+        workspaceEpoch.get() == startedEpoch
 
     // --- Simulation days -----------------------------------------------------
     // A "day" is one top-level generation action: a feed Pulse batch, a user
@@ -265,14 +283,23 @@ class AiSocialMediaRepository(
             .maxOrNull() ?: 1
         if (maxDay > 1) return
 
-        val zone = ZoneId.systemDefault()
-        fun dateOf(ms: Long): LocalDate =
-            Instant.ofEpochMilli(ms).atZone(zone).toLocalDate()
+        // Local-midnight epoch millis as the date key. Calendar (not
+        // java.time) because minSdk is 24 and java.time needs API 26 or
+        // core-library desugaring.
+        fun dateOf(ms: Long): Long {
+            val calendar = java.util.Calendar.getInstance()
+            calendar.timeInMillis = ms
+            calendar.set(java.util.Calendar.HOUR_OF_DAY, 0)
+            calendar.set(java.util.Calendar.MINUTE, 0)
+            calendar.set(java.util.Calendar.SECOND, 0)
+            calendar.set(java.util.Calendar.MILLISECOND, 0)
+            return calendar.timeInMillis
+        }
 
         val distinctDates = topLevelTimes.map(::dateOf).distinct().sorted()
         if (distinctDates.size <= 1) return
         val dayByDate = distinctDates.mapIndexed { index, date -> date to (index + 1) }.toMap()
-        fun floorDayFor(date: LocalDate): Int =
+        fun floorDayFor(date: Long): Int =
             dayByDate.entries.lastOrNull { it.key <= date }?.value ?: 1
 
         val postDayById = posts.associate { it.id to (dayByDate[dateOf(it.createdAt)] ?: 1) }
@@ -297,10 +324,10 @@ class AiSocialMediaRepository(
             val day = floorDayFor(dateOf(message.createdAt))
             if (day == message.dayIndex) null else message.copy(dayIndex = day)
         }
-        if (updatedPosts.isNotEmpty()) dao.upsertPosts(updatedPosts)
-        if (updatedHistory.isNotEmpty()) dao.upsertHistoryEntries(updatedHistory)
-        if (updatedComments.isNotEmpty()) dao.upsertComments(updatedComments)
-        if (updatedMessages.isNotEmpty()) dao.upsertMessages(updatedMessages)
+        // One transaction: a kill mid-backfill would otherwise leave posts
+        // re-dated while history/comments/messages stay on Day 1, and the
+        // maxDay guard above would make that corruption permanent.
+        dao.applyLegacyDayBackfill(updatedPosts, updatedHistory, updatedComments, updatedMessages)
         if (updatedPosts.isNotEmpty() || updatedHistory.isNotEmpty() ||
             updatedComments.isNotEmpty() || updatedMessages.isNotEmpty()
         ) {
@@ -431,6 +458,9 @@ class AiSocialMediaRepository(
     suspend fun ensureSeeded() {
         slotSaveMutex.withLock {
             SeedInitializer.ensureSeeded(dao, mediaStore, preferences)
+            // A previous process may have died mid image generation; the
+            // rows would otherwise shimmer forever with no retry affordance.
+            dao.failStuckGeneratingPosts()
             // First launch after the v10 migration (or a fresh install):
             // spread pre-day rows stamped 1 across their real calendar days.
             backfillLegacyDayIndices()
@@ -484,9 +514,12 @@ class AiSocialMediaRepository(
         // pre-restore active slot (see slotSaveMutex).
         slotSaveMutex.withLock {
             backupManager.restoreFromFile(file)
+            bumpWorkspaceEpoch()
             invalidateDayCache()
             // Backups predating simulation days decode every row as Day 1.
             backfillLegacyDayIndices()
+            // The backup may hold posts stuck in GENERATING from a killed run.
+            dao.failStuckGeneratingPosts()
             preferences.clearPostSuggestions()
         }
     }
@@ -619,7 +652,7 @@ class AiSocialMediaRepository(
         avatarPath: String?,
         accentIndex: Int
     ): AiCharacterEntity {
-        val id = existingId ?: "char_${UUID.randomUUID().toString().take(8)}"
+        val id = existingId ?: "char_${UUID.randomUUID().toString()}"
         val existing = if (existingId != null) dao.getCharacterOnce(existingId) else null
         val cleanName = name.trim().ifBlank { "New AI Social Media" }
         val cleanHandle = sanitizeUsername(username.ifBlank { cleanName })
@@ -648,11 +681,23 @@ class AiSocialMediaRepository(
     }
 
     suspend fun deleteCharacter(characterId: String) {
-        dao.deletePostsByCharacter(characterId)
-        dao.deleteMessagesForCharacter(characterId)
-        dao.deleteCharacterById(characterId)
+        val character = dao.getCharacterOnce(characterId)
+        // Media that may become orphaned with this character.
+        val mediaCandidates = buildList {
+            character?.avatarPath?.let { add(it) }
+            dao.getAllPostsOnce().filter { it.authorId == characterId }
+                .mapNotNullTo(this) { it.imagePath }
+            dao.getAllCommentsOnce().filter { it.authorId == characterId }
+                .mapNotNullTo(this) { it.authorAvatarPath }
+        }.distinct()
+        // Atomic: its posts, those posts' comments, its DM thread, itself.
+        dao.deleteCharacterCascade(characterId)
         preferences.clearPostSuggestions()
         autosaveCurrentToActiveSlot()
+        // Only after the DB no longer references them (and no other slot does).
+        mediaCandidates.forEach { path ->
+            if (!isMediaStillReferenced(path)) mediaStore.deleteFile(path)
+        }
     }
 
     suspend fun generateCharacterPortrait(
@@ -673,46 +718,42 @@ class AiSocialMediaRepository(
     }
 
     suspend fun toggleLikePost(postId: String) {
-        val post = dao.getPostOnce(postId) ?: return
-        val nowLiked = !post.isLikedByUser
-        dao.updatePost(
-            post.copy(
-                isLikedByUser = nowLiked,
-                likeCount = (post.likeCount + if (nowLiked) 1 else -1).coerceAtLeast(0)
-            )
-        )
+        // Atomic single-statement toggle: a double-tap can't lose a tap.
+        dao.toggleLikePost(postId)
         autosaveCurrentToActiveSlot()
     }
 
     suspend fun toggleRepost(postId: String) {
-        val post = dao.getPostOnce(postId) ?: return
-        val nowReposted = !post.isRepostedByUser
-        dao.updatePost(
-            post.copy(
-                isRepostedByUser = nowReposted,
-                repostCount = (post.repostCount + if (nowReposted) 1 else -1).coerceAtLeast(0)
-            )
-        )
+        dao.toggleRepostPost(postId)
         autosaveCurrentToActiveSlot()
     }
 
     suspend fun deletePost(postId: String) {
         val post = dao.getPostOnce(postId)
         val path = post?.imagePath
-        if (!path.isNullOrBlank()) {
-            val slotSnapshots = dao.getAllSaveSlotsOnce()
-                .filter { !it.isEmpty }
-                .map { it.snapshotJson }
-            val stillReferencedInSlots =
-                path in mediaPathsInSnapshots(slotSnapshots) ||
-                    slotSnapshots.any { snapshotJsonReferencesPath(it, path) }
-            if (!stillReferencedInSlots) {
-                mediaStore.deleteFile(path)
-            }
-        }
-        dao.deleteCommentsForPost(postId)
-        dao.deletePostById(postId)
+        // Rows first, atomically (comments + history entry + post), then save
+        // the slot, and only then touch the media file: a crash in between
+        // must never leave a READY post pointing at a deleted image.
+        dao.deletePostCascade(postId)
         autosaveCurrentToActiveSlot()
+        if (!path.isNullOrBlank() && !isMediaStillReferenced(path)) {
+            mediaStore.deleteFile(path)
+        }
+    }
+
+    /** Whether [path] is still used by the live workspace or by any save
+     *  slot's snapshot (decoded or raw-JSON form). */
+    private suspend fun isMediaStillReferenced(path: String): Boolean {
+        if (path.isBlank()) return false
+        if (dao.getUserProfileOnce()?.avatarPath == path) return true
+        if (dao.getAllCharactersOnce().any { it.avatarPath == path }) return true
+        if (dao.getAllPostsOnce().any { it.imagePath == path }) return true
+        if (dao.getAllCommentsOnce().any { it.authorAvatarPath == path }) return true
+        val slotSnapshots = dao.getAllSaveSlotsOnce()
+            .filter { !it.isEmpty }
+            .map { it.snapshotJson }
+        return path in mediaPathsInSnapshots(slotSnapshots) ||
+            slotSnapshots.any { snapshotJsonReferencesPath(it, path) }
     }
 
     // --- Save Slot Operations ---
@@ -753,7 +794,8 @@ class AiSocialMediaRepository(
     ): SaveSlotEntity? {
         val existing = dao.getSaveSlotOnce(slotId) ?: return null
         val snapshot = captureCurrentSnapshot()
-        val encoded = SlotSnapshotCodec.encode(snapshot)
+        // Whole-workspace JSON encoding is CPU work; keep it off the main thread.
+        val encoded = withContext(Dispatchers.Default) { SlotSnapshotCodec.encode(snapshot) }
         val resolvedTitle = titleOverride?.trim()?.takeIf { it.isNotBlank() }
             ?: if (existing.isEmpty && existing.title.startsWith("Save Slot")) {
                 "Timeline ${existing.slotNumber}"
@@ -831,14 +873,34 @@ class AiSocialMediaRepository(
             if (slot.isEmpty || slot.snapshotJson.isBlank()) {
                 throw IllegalStateException("This save slot is empty.")
             }
-            val snapshot = SlotSnapshotCodec.decode(slot.snapshotJson)
+            // Capture unsaved live divergence into the outgoing slot first:
+            // some actions can leave live-only changes (a swallowed autosave
+            // failure, a cancelled generation's partial writes), and loading
+            // would otherwise silently discard them.
+            val previousActive = preferences.activeSlotId.first()?.takeIf {
+                it.isNotBlank() && it != slotId
+            }
+            if (previousActive != null && dao.getSaveSlotOnce(previousActive) != null) {
+                runCatching {
+                    writeCurrentSnapshotToSlotLocked(previousActive, activateSlot = false)
+                }.onFailure { Log.w(TAG, "Could not save current workspace before slot load", it) }
+            }
+            val snapshot = withContext(Dispatchers.Default) {
+                SlotSnapshotCodec.decode(slot.snapshotJson)
+            }
             dao.replaceWorkspace(snapshot)
+            bumpWorkspaceEpoch()
             invalidateDayCache()
             // Old-format slot snapshots carry no dayIndex (all Day 1).
             backfillLegacyDayIndices()
+            // A snapshot taken while a post image was generating can contain
+            // GENERATING forever; reconcile so the UI offers retry, then
+            // persist the reconciled snapshot back into the loaded slot.
+            dao.failStuckGeneratingPosts()
             preferences.clearPostSuggestions()
             // Themes and preferences are global settings—never overwrite activeTheme on load.
             preferences.setActiveSlotId(slotId)
+            writeCurrentSnapshotToSlotLocked(slotId, activateSlot = false)
             slot
         }
     }
@@ -893,6 +955,7 @@ class AiSocialMediaRepository(
             }
 
             dao.replaceWorkspace(snapshot)
+            bumpWorkspaceEpoch()
             invalidateDayCache()
             preferences.clearPostSuggestions()
             val now = System.currentTimeMillis()
@@ -908,7 +971,7 @@ class AiSocialMediaRepository(
                 postCount = snapshot.posts.size,
                 messageCount = snapshot.messages.size,
                 themeName = snapshot.themeName,
-                snapshotJson = SlotSnapshotCodec.encode(snapshot),
+                snapshotJson = withContext(Dispatchers.Default) { SlotSnapshotCodec.encode(snapshot) },
                 updatedAt = now
             )
             dao.upsertSaveSlot(updated)
@@ -924,19 +987,34 @@ class AiSocialMediaRepository(
         universeDescription: String,
         mode: NewSlotMode
     ): SaveSlotEntity {
-        val allSlots = dao.getAllSaveSlotsOnce()
-        val nextNumber = (allSlots.maxOfOrNull { it.slotNumber } ?: 0) + 1
-        val id = "slot_${UUID.randomUUID().toString().take(8)}"
-        val blankSlot = SaveSlotEntity(
-            id = id,
-            slotNumber = nextNumber,
-            title = title.trim().ifBlank { "Timeline $nextNumber" },
-            notes = notes.trim(),
-            universeDescription = universeDescription.trim().ifBlank { DEFAULT_UNIVERSE_DESCRIPTION },
-            isEmpty = true
-        )
-        dao.upsertSaveSlot(blankSlot)
-        return startFreshInSlot(id, blankSlot.title, blankSlot.notes, universeDescription, mode)
+        // Allocate the slot number and insert the row under the slot mutex,
+        // so two concurrent creates can never mint the same number (there is
+        // no unique constraint on slotNumber).
+        val blankSlot = slotSaveMutex.withLock {
+            val allSlots = dao.getAllSaveSlotsOnce()
+            val nextNumber = (allSlots.maxOfOrNull { it.slotNumber } ?: 0) + 1
+            val blank = SaveSlotEntity(
+                id = "slot_${UUID.randomUUID()}",
+                slotNumber = nextNumber,
+                title = title.trim().ifBlank { "Timeline $nextNumber" },
+                notes = notes.trim(),
+                universeDescription = universeDescription.trim()
+                    .ifBlank { DEFAULT_UNIVERSE_DESCRIPTION },
+                isEmpty = true
+            )
+            dao.upsertSaveSlot(blank)
+            blank
+        }
+        return try {
+            startFreshInSlot(blankSlot.id, blankSlot.title, blankSlot.notes, universeDescription, mode)
+        } catch (e: Exception) {
+            // Don't strand a blank slot when the fresh start fails.
+            slotSaveMutex.withLock {
+                val row = dao.getSaveSlotOnce(blankSlot.id)
+                if (row != null && row.isEmpty) dao.deleteSaveSlotById(blankSlot.id)
+            }
+            throw e
+        }
     }
 
     // The slot-row operations below share slotSaveMutex with snapshot
@@ -964,7 +1042,7 @@ class AiSocialMediaRepository(
             val allSlots = dao.getAllSaveSlotsOnce()
             val nextNumber = (allSlots.maxOfOrNull { it.slotNumber } ?: 0) + 1
             val copy = source.copy(
-                id = "slot_${UUID.randomUUID().toString().take(8)}",
+                id = "slot_${UUID.randomUUID().toString()}",
                 slotNumber = nextNumber,
                 title = "${source.title} (Copy)",
                 updatedAt = System.currentTimeMillis()
@@ -994,8 +1072,13 @@ class AiSocialMediaRepository(
                 dao.deleteSaveSlotById(slotId)
             }
             if (currentActive == slotId) {
-                val fallback = dao.getAllSaveSlotsOnce().firstOrNull { !it.isEmpty }?.id
-                preferences.setActiveSlotId(fallback)
+                // Do NOT repoint at a fallback slot without loading it: the
+                // live tables still hold the deleted timeline, and the next
+                // autosave would write it over the fallback's snapshot. With
+                // no active slot autosave is a no-op, and the open timeline
+                // stays intact (as the delete dialog promises) until the
+                // user loads another slot.
+                preferences.setActiveSlotId(null)
                 preferences.clearPostSuggestions()
             }
         }
@@ -1055,6 +1138,7 @@ class AiSocialMediaRepository(
                 themeName = preferences.activeTheme.first().name
             )
             dao.replaceWorkspace(snapshot)
+            bumpWorkspaceEpoch()
             invalidateDayCache()
             preferences.clearPostSuggestions()
 
@@ -1154,9 +1238,9 @@ class AiSocialMediaRepository(
         val staysInWorld = if (isNews) true else Random.nextFloat() < 0.45f
         val newAccount = AiCharacterEntity(
             id = if (isNews) {
-                "news_${UUID.randomUUID().toString().take(8)}"
+                "news_${UUID.randomUUID().toString()}"
             } else {
-                "auto_${UUID.randomUUID().toString().take(8)}"
+                "auto_${UUID.randomUUID().toString()}"
             },
             // Backstop: specs are softened at parse time in SocialAiService,
             // but never persist an em dash even if a spec arrives another way.
@@ -1210,7 +1294,17 @@ class AiSocialMediaRepository(
     // slot + simulation day + calendar day so they auto-refresh every day and
     // survive reopening the composer or restarting the app.
 
-    private fun currentCalendarDay(): Long = LocalDate.now().toEpochDay()
+    /** Local calendar day as a stable epoch-day number (Calendar: see backfill). */
+    private fun currentCalendarDay(): Long {
+        val calendar = java.util.Calendar.getInstance()
+        calendar.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        calendar.set(java.util.Calendar.MINUTE, 0)
+        calendar.set(java.util.Calendar.SECOND, 0)
+        calendar.set(java.util.Calendar.MILLISECOND, 0)
+        // Add the offset so the key is a local-midnight epoch day, not UTC's.
+        val offsetMs = calendar.timeZone.getOffset(calendar.timeInMillis)
+        return (calendar.timeInMillis + offsetMs) / 86_400_000L
+    }
 
     private suspend fun cachedPostSuggestionsFor(
         slotId: String,
@@ -1340,6 +1434,7 @@ class AiSocialMediaRepository(
         memory: AiMemory,
         photoGenMode: PhotoGenMode
     ): Int {
+        val startedEpoch = currentWorkspaceEpoch()
         val drafts = aiService.generateFeedPulse(
             userProfile = user,
             eligibleCharacters = eligiblePool,
@@ -1355,7 +1450,7 @@ class AiSocialMediaRepository(
         drafts.forEachIndexed { idx, draft ->
             val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
                 ?: return@forEachIndexed
-            val postId = "post_${UUID.randomUUID().toString().take(10)}"
+            val postId = "post_${UUID.randomUUID().toString()}"
             val status = if (draft.shouldGeneratePhoto && !draft.photoScenePrompt.isNullOrBlank()) {
                 ImageStatus.GENERATING.name
             } else {
@@ -1385,7 +1480,7 @@ class AiSocialMediaRepository(
                 val commenter = resolveOrCreateAccount(cDraft.characterId, cDraft.autoAccount, eligiblePool)
                 if (commenter != null) {
                     val entity = PostCommentEntity(
-                        id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                        id = "cmt_${UUID.randomUUID().toString()}",
                         postId = postId,
                         authorId = commenter.id,
                         isUserAuthor = false,
@@ -1429,6 +1524,10 @@ class AiSocialMediaRepository(
                 postAuthors.remove(postId)
             }
         }
+
+        // The slot/timeline may have been switched while the model ran: the
+        // batch belongs to the old workspace, so write nothing into the new one.
+        if (!epochUnchanged(startedEpoch)) return 0
 
         if (createdPosts.isNotEmpty()) {
             // The whole batch is one new simulation day; opening it ends
@@ -1580,7 +1679,7 @@ class AiSocialMediaRepository(
                 val commenter = resolveOrCreateAccount(cDraft.characterId, cDraft.autoAccount, eligiblePool)
                     ?: return@mapIndexedNotNull null
                 PostCommentEntity(
-                    id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                    id = "cmt_${UUID.randomUUID().toString()}",
                     postId = post.id,
                     authorId = commenter.id,
                     isUserAuthor = false,
@@ -1626,6 +1725,7 @@ class AiSocialMediaRepository(
         scenePrompt: String,
         universeDescription: String
     ) {
+        val startedEpoch = currentWorkspaceEpoch()
         try {
             val avatarBitmap = mediaStore.loadBitmap(author.avatarPath, maxDimension = 1024)
             val generated = aiService.generateCharacterImageForPost(
@@ -1635,8 +1735,14 @@ class AiSocialMediaRepository(
                 universeDescription = universeDescription
             )
             val savedPath = mediaStore.saveBitmap(generated, "post_${author.id}")
-            // If the post is gone, the workspace was switched meanwhile;
-            // that load already saved its own slot — don't autosave here.
+            // If the workspace was switched while generating, the result
+            // belongs to the old timeline: never write it into the new slot
+            // (cloned slots share post IDs, so a row-existence check is not
+            // enough). Drop the orphaned file instead.
+            if (!epochUnchanged(startedEpoch)) {
+                mediaStore.deleteFile(savedPath)
+                return
+            }
             val current = dao.getPostOnce(postId) ?: return
             dao.updatePost(
                 current.copy(
@@ -1650,6 +1756,7 @@ class AiSocialMediaRepository(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Post image generation failed for post=$postId", e)
+            if (!epochUnchanged(startedEpoch)) return
             val current = dao.getPostOnce(postId) ?: return
             dao.updatePost(
                 current.copy(
@@ -1667,9 +1774,10 @@ class AiSocialMediaRepository(
         trendingTag: String?,
         onPostSaved: suspend (generating: Boolean) -> Unit = {}
     ): PublishPostOutcome {
+        val startedEpoch = currentWorkspaceEpoch()
         val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
         val savedImagePath = attachedImageUri?.let { mediaStore.saveUri(it, "user_post") }
-        val postId = "post_${UUID.randomUUID().toString().take(10)}"
+        val postId = "post_${UUID.randomUUID().toString()}"
         val cleanText = textContent.trim()
         val cleanTag = trendingTag?.trim()?.removePrefix("#")?.takeIf { it.isNotBlank() }
         // Publishing opens a new simulation day (ending the previous one).
@@ -1721,7 +1829,8 @@ class AiSocialMediaRepository(
                     memory = memory,
                     post = post,
                     postBitmap = mediaStore.loadBitmap(savedImagePath, maxDimension = 1024),
-                    dayIndex = newDay
+                    dayIndex = newDay,
+                    startedEpoch = startedEpoch
                 )
                 resultSummary = reactions.resultSummary
                 impactSummary = reactions.impactSummary
@@ -1763,10 +1872,15 @@ class AiSocialMediaRepository(
 
         val finalPost = dao.getPostOnce(postId) ?: post
         // Only user-created accounts impacted by the post appear in "What Accounts Thought".
-        val resolvedThoughts = applyRelationshipImpacts(
+        // Fresh rows: scores may have changed while the AI ran (do not
+        // overwrite concurrent edits with a pre-generation snapshot).
+        val (resolvedThoughts, impactedCharacters) = applyRelationshipImpacts(
             impacts = rawImpacts,
-            charactersById = eligiblePool.associateBy { it.id }
+            charactersById = dao.getAllCharactersOnce().associateBy { it.id }
         )
+        if (impactedCharacters.isNotEmpty()) {
+            dao.upsertCharacters(impactedCharacters)
+        }
         val resolvedResult = resultSummary.ifBlank {
             if (collectedComments.isNotEmpty()) {
                 "Your post drew ${finalPost.likeCount} likes and ${collectedComments.size} replies from across the timeline."
@@ -1783,7 +1897,7 @@ class AiSocialMediaRepository(
             }
         }
         val historyEntry = HistoryEntryEntity(
-            id = "hist_post_${UUID.randomUUID().toString().take(8)}",
+            id = "hist_post_${UUID.randomUUID().toString()}",
             entryType = HistoryEntryType.USER_POST.name,
             title = cleanTag?.let { "Post · #$it" } ?: "Timeline Post",
             description = cleanText,
@@ -1795,6 +1909,16 @@ class AiSocialMediaRepository(
             createdAt = post.createdAt,
             dayIndex = newDay
         )
+        // The slot may have been switched while the day generated: don't write
+        // this day's history (or autosave) into the new timeline.
+        if (!epochUnchanged(startedEpoch)) {
+            return PublishPostOutcome(
+                postId = postId,
+                historyEntry = historyEntry,
+                bannerPreview = "Timeline changed during generation; the rest of the day was not saved.",
+                generationError = "Timeline changed during generation."
+            )
+        }
         dao.upsertHistoryEntry(historyEntry)
 
         val bannerText = buildString {
@@ -1833,7 +1957,8 @@ class AiSocialMediaRepository(
         memory: AiMemory,
         post: SocialPostEntity,
         postBitmap: Bitmap?,
-        dayIndex: Int
+        dayIndex: Int,
+        startedEpoch: Long
     ): PublishReactions {
         suspend fun request(bitmap: Bitmap?) = aiService.generatePostReactions(
             userProfile = user,
@@ -1857,16 +1982,21 @@ class AiSocialMediaRepository(
             Log.w(TAG, "Image reaction request failed; retrying without the image", e)
             request(null)
         }
-        val latest = dao.getPostOnce(post.id)
-        if (latest != null) {
-            dao.updatePost(latest.copy(likeCount = latest.likeCount + batch.extraLikes))
+        // Timeline switched while the model ran: these reactions belong to
+        // the old slot. Write nothing into the new one.
+        if (!epochUnchanged(startedEpoch)) {
+            return PublishReactions(emptyList(), "", "", emptyList())
+        }
+        if (batch.extraLikes > 0) {
+            // Atomic increment: a concurrent like toggle can't be clobbered.
+            dao.addLikeCount(post.id, batch.extraLikes)
         }
         val now = System.currentTimeMillis()
         val commentEntities = batch.comments.mapIndexedNotNull { idx, draft ->
             val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
                 ?: return@mapIndexedNotNull null
             PostCommentEntity(
-                id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                id = "cmt_${UUID.randomUUID().toString()}",
                 postId = post.id,
                 authorId = author.id,
                 isUserAuthor = false,
@@ -1908,7 +2038,7 @@ class AiSocialMediaRepository(
                 val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
                     ?: return@mapIndexedNotNull null
                 PostCommentEntity(
-                    id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                    id = "cmt_${UUID.randomUUID().toString()}",
                     postId = post.id,
                     authorId = author.id,
                     isUserAuthor = false,
@@ -1991,10 +2121,11 @@ class AiSocialMediaRepository(
 
         val existing = existingHistoryId?.let { dao.getHistoryEntryOnce(it) }
         val poolMap = eligiblePool.associateBy { it.id }.toMutableMap()
-        if (existing != null) {
+        val reverted = if (existing != null) {
             // Undo prior deltas from this event when regenerating responses so scores stay accurate.
+            // Not persisted yet: revert + apply + history entry commit atomically below.
             val priorThoughts = HistoryJsonCodec.decodeThoughts(existing.accountThoughtsJson)
-            val reverted = priorThoughts.mapNotNull { old ->
+            priorThoughts.mapNotNull { old ->
                 val charId = old.characterId ?: return@mapNotNull null
                 val cur = poolMap[charId] ?: return@mapNotNull null
                 if (!cur.isUserCreated || old.scoreDelta == 0) return@mapNotNull null
@@ -2004,18 +2135,18 @@ class AiSocialMediaRepository(
                 poolMap[charId] = updated
                 updated
             }
-            if (reverted.isNotEmpty()) {
-                dao.upsertCharacters(reverted)
-            }
+        } else {
+            emptyList()
         }
 
-        val resolvedThoughts = applyRelationshipImpacts(
+        val (resolvedThoughts, impactedCharacters) = applyRelationshipImpacts(
             impacts = resolution.relationshipImpacts,
-            charactersById = poolMap
+            charactersById = poolMap,
+            persist = false
         )
 
         val entry = HistoryEntryEntity(
-            id = existing?.id ?: "hist_evt_${UUID.randomUUID().toString().take(8)}",
+            id = existing?.id ?: "hist_evt_${UUID.randomUUID().toString()}",
             entryType = HistoryEntryType.EVENT.name,
             title = eventDraft.title,
             description = eventDraft.description,
@@ -2032,7 +2163,10 @@ class AiSocialMediaRepository(
             // entry's responses keeps the day it originally happened on.
             dayIndex = existing?.dayIndex ?: beginNewDay()
         )
-        dao.upsertHistoryEntry(entry)
+        // One transaction: a crash can never leave reverted scores in the DB
+        // without the history entry that records them (which would make the
+        // next regeneration revert the same deltas twice).
+        dao.applyEventResolution(reverted, impactedCharacters, entry)
 
         val popupText = resolution.shortPopupSummary.ifBlank { resolution.resultDescription }.take(300)
         // Covers fresh resolutions and response regenerations alike
@@ -2081,24 +2215,36 @@ class AiSocialMediaRepository(
             character = character,
             titleType = titleType
         )
-        // Only update the relationship title; keep the current -100..100 score unchanged.
-        val updated = character.copy(relationshipTitle = newTitle)
+        // Only update the relationship title; keep the current -100..100 score
+        // unchanged. Re-read the row: the AI call may have taken seconds and
+        // another action may have changed the score meanwhile.
+        val fresh = dao.getCharacterOnce(characterId) ?: return null
+        val updated = fresh.copy(relationshipTitle = newTitle)
         dao.upsertCharacter(updated)
         autosaveCurrentToActiveSlot()
         return updated
     }
 
+    /**
+     * Applies AI relationship impacts to the given characters. Returns the
+     * history thoughts plus the updated rows; persists them unless
+     * [persist] is false (event resolution batches them with its history
+     * entry in one transaction). Records the *applied* delta (after the
+     * ±100 clamp), so regenerating an event can revert exactly what it did.
+     */
     private suspend fun applyRelationshipImpacts(
         impacts: List<RelationshipImpact>,
-        charactersById: Map<String, AiCharacterEntity>
-    ): List<AccountThought> {
-        if (impacts.isEmpty()) return emptyList()
+        charactersById: Map<String, AiCharacterEntity>,
+        persist: Boolean = true
+    ): Pair<List<AccountThought>, List<AiCharacterEntity>> {
+        if (impacts.isEmpty()) return emptyList<AccountThought>() to emptyList()
         val updatedCharacters = mutableListOf<AiCharacterEntity>()
         val thoughts = mutableListOf<AccountThought>()
         impacts.forEach { impact ->
             val current = charactersById[impact.characterId] ?: return@forEach
             if (!current.isUserCreated) return@forEach
             val newScore = (current.relationshipScore + impact.scoreDelta).coerceIn(-100, 100)
+            val appliedDelta = newScore - current.relationshipScore
             val newTitle = impact.newTitle.ifBlank { current.relationshipTitle }
             updatedCharacters.add(
                 current.copy(
@@ -2113,15 +2259,17 @@ class AiSocialMediaRepository(
                     accountHandle = current.username,
                     sentiment = impact.sentiment,
                     thought = impact.thought,
-                    scoreDelta = impact.scoreDelta,
+                    // The applied (clamped) delta: reverting must restore the
+                    // exact previous score even at the ±100 bounds.
+                    scoreDelta = appliedDelta,
                     newRelationshipTitle = newTitle
                 )
             )
         }
-        if (updatedCharacters.isNotEmpty()) {
+        if (persist && updatedCharacters.isNotEmpty()) {
             dao.upsertCharacters(updatedCharacters)
         }
-        return thoughts
+        return thoughts to updatedCharacters
     }
 
     suspend fun sendCommentAndGenerateReply(postId: String, replyText: String) {
@@ -2131,7 +2279,7 @@ class AiSocialMediaRepository(
         // Commenting does not advance the day; it stamps the open one.
         val stampDay = currentDayForStamping()
         val userComment = PostCommentEntity(
-            id = "cmt_${UUID.randomUUID().toString().take(10)}",
+            id = "cmt_${UUID.randomUUID().toString()}",
             postId = postId,
             authorId = "user",
             isUserAuthor = true,
@@ -2160,6 +2308,7 @@ class AiSocialMediaRepository(
         } else {
             null
         }
+        val startedEpoch = currentWorkspaceEpoch()
         val result = aiService.generateThreadReply(
             userProfile = user,
             eligibleCharacters = eligiblePool,
@@ -2170,11 +2319,13 @@ class AiSocialMediaRepository(
             userReplyText = replyText.trim(),
             postBitmap = threadPostBitmap
         )
+        // Slot switched while the model ran: the reply belongs to the old one.
+        if (!epochUnchanged(startedEpoch)) return
         val aiEntities = result.replies.mapIndexedNotNull { idx, draft ->
             val author = resolveOrCreateAccount(draft.characterId, draft.autoAccount, eligiblePool)
                 ?: return@mapIndexedNotNull null
             PostCommentEntity(
-                id = "cmt_${UUID.randomUUID().toString().take(10)}",
+                id = "cmt_${UUID.randomUUID().toString()}",
                 postId = postId,
                 authorId = author.id,
                 isUserAuthor = false,
@@ -2189,10 +2340,13 @@ class AiSocialMediaRepository(
         if (aiEntities.isNotEmpty()) {
             dao.upsertComments(aiEntities)
         }
-        applyRelationshipImpacts(
+        val (_, impactedCharacters) = applyRelationshipImpacts(
             impacts = result.relationshipImpacts,
-            charactersById = eligiblePool.associateBy { it.id }
+            charactersById = dao.getAllCharactersOnce().associateBy { it.id }
         )
+        if (impactedCharacters.isNotEmpty()) {
+            dao.upsertCharacters(impactedCharacters)
+        }
         autosaveCurrentToActiveSlot()
     }
 
@@ -2211,7 +2365,7 @@ class AiSocialMediaRepository(
         // Chatting does not advance the day; it stamps the open one.
         val stampDay = currentDayForStamping()
         val userMsg = DirectMessageEntity(
-            id = "dm_${UUID.randomUUID().toString().take(10)}",
+            id = "dm_${UUID.randomUUID().toString()}",
             characterId = characterId,
             isFromUser = true,
             textContent = cleanText,
@@ -2225,6 +2379,7 @@ class AiSocialMediaRepository(
 
         val otherAccounts = dao.getAllCharactersOnce()
             .filter { it.id != characterId && ((!it.isAutoGenerated && !it.isNewsAccount) || it.isRetained) }
+        val startedEpoch = currentWorkspaceEpoch()
         val reply = aiService.streamDirectMessageReply(
             userProfile = user,
             character = character,
@@ -2234,9 +2389,12 @@ class AiSocialMediaRepository(
             userMessage = cleanText,
             onPartialText = onStreamingPartial
         )
+        // A slot switch while the reply streamed means this conversation no
+        // longer belongs to the open timeline; don't write into the new slot.
+        if (!epochUnchanged(startedEpoch)) return
         dao.upsertMessage(
             DirectMessageEntity(
-                id = "dm_${UUID.randomUUID().toString().take(10)}",
+                id = "dm_${UUID.randomUUID().toString()}",
                 characterId = characterId,
                 isFromUser = false,
                 textContent = reply,
@@ -2255,6 +2413,7 @@ class AiSocialMediaRepository(
     ): ProactiveDmOutcome? {
         val settings = preferences.globalSettings.first()
         if (!force && !settings.proactiveDmsEnabled) return null
+        val startedEpoch = currentWorkspaceEpoch()
         if (expectedActiveSlotId != null &&
             preferences.activeSlotId.first() != expectedActiveSlotId
         ) {
@@ -2279,14 +2438,18 @@ class AiSocialMediaRepository(
 
         // The slot may have switched while the model was generating; a
         // day-end DM belongs to the slot whose day ended, nowhere else.
+        if (!epochUnchanged(startedEpoch)) return null
         if (expectedActiveSlotId != null &&
             preferences.activeSlotId.first() != expectedActiveSlotId
         ) {
             return null
         }
-        val sender = candidates.find { it.id == draft.characterId } ?: candidates.first()
+        // Never re-attribute the message to a different account than the one
+        // it was written for; the caller logs and skips this roll instead.
+        val sender = candidates.find { it.id == draft.characterId }
+            ?: throw IllegalStateException("Proactive DM chose an unknown account.")
         val msg = DirectMessageEntity(
-            id = "dm_${UUID.randomUUID().toString().take(10)}",
+            id = "dm_${UUID.randomUUID().toString()}",
             characterId = sender.id,
             isFromUser = false,
             textContent = draft.messageText,

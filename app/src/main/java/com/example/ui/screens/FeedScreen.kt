@@ -52,6 +52,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -93,6 +95,7 @@ import com.example.ui.components.MentionSuggestionsCard
 import com.example.ui.components.AiSocialMediaAvatar
 import com.example.ui.components.SocialPostCard
 import com.example.ui.components.UniverseDescriptionDialog
+import com.example.ui.components.UriSaver
 import com.example.ui.components.extractActiveMentionQuery
 import com.example.ui.components.insertMentionIntoValue
 import com.example.ui.theme.LocalAiSocialMediaColors
@@ -692,7 +695,11 @@ private fun ComposePostSheet(
         mutableStateOf(TextFieldValue(""))
     }
     var topicTag by rememberSaveable { mutableStateOf("") }
-    var pickedImageUri by remember { mutableStateOf<Uri?>(null) }
+    // Saveable: a rotation must not silently drop the picked photo while the
+    // draft text survives (the post would publish text-only).
+    var pickedImageUri by rememberSaveable(stateSaver = UriSaver) {
+        mutableStateOf<Uri?>(null)
+    }
 
     // Opening the composer lazily generates (or loads) today's three ideas;
     // re-runs if the simulation day changes while the sheet stays open.
@@ -711,9 +718,17 @@ private fun ComposePostSheet(
     }
 
     val isSubmitting = composeTaskState is AiTaskState.Loading
+    // While submitting, refuse the Hidden transition itself: refusing only in
+    // onDismissRequest leaves the sheet already animated away and the parent
+    // flag still true, so it can never be re-opened.
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target -> !(isSubmitting && target == SheetValue.Hidden) }
+    )
 
     ModalBottomSheet(
         onDismissRequest = { if (!isSubmitting) onDismiss() },
+        sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface
     ) {
         Column(
@@ -867,9 +882,19 @@ private fun ComposePostSheet(
             if (isSubmitting) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = (composeTaskState as AiTaskState.Loading).label,
+                    text = composeTaskState.label,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
+                )
+            }
+            // Publish failures keep the sheet open (draft intact); the error
+            // must be visible here, not only in a state nothing renders.
+            (composeTaskState as? AiTaskState.Error)?.let { error ->
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = error.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
                 )
             }
         }

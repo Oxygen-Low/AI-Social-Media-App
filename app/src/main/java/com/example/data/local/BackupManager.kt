@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -60,21 +61,15 @@ class BackupManager(
 
     private suspend fun buildPayload(): BackupPayload {
         val theme = preferences.activeTheme.first()
-        val live = WorkspaceSnapshot(
-            userProfile = dao.getUserProfileOnce(),
-            characters = dao.getAllCharactersOnce(),
-            posts = dao.getAllPostsOnce(),
-            comments = dao.getAllCommentsOnce(),
-            messages = dao.getAllMessagesOnce(),
-            historyEntries = dao.getAllHistoryEntriesOnce(),
-            themeName = theme.name
-        )
+        // One Room transaction: the live workspace and the slot table must
+        // agree, or a restore could silently revert the feed to an older copy.
+        val rows = dao.captureBackupRows(themeName = theme.name)
         return BackupPayload(
             createdAtEpochMs = System.currentTimeMillis(),
             appVersionName = BuildConfig.VERSION_NAME,
             appVersionCode = BuildConfig.VERSION_CODE,
-            liveWorkspace = live,
-            saveSlots = dao.getAllSaveSlotsOnce(),
+            liveWorkspace = rows.workspace,
+            saveSlots = rows.saveSlots,
             preferences = preferences.snapshotAll()
         )
     }
@@ -113,16 +108,23 @@ class BackupManager(
         val safeReason = reason.replace(Regex("[^A-Za-z0-9-]"), "-").ifBlank { "manual" }
         val dir = DatabaseSnapshots.backupDir(appContext)
 
-        // Make room first: at the cap, this deletes the oldest backup(s).
-        DatabaseSnapshots.pruneBackups(dir, prefix = "backup-", keep = MAX_INTERNAL_BACKUPS - 1)
-
         val file = File(dir, "backup-$safeReason-${nextBackupStamp()}.zip")
-        FileOutputStream(file).use { out ->
-            BackupArchive.writeBackupZip(payload, media, out)
+        // Write to a temp file first and rename on success: pruning BEFORE a
+        // failed write used to delete the oldest good backup and leave a
+        // partial zip behind. (A .tmp suffix keeps it out of the backup list.)
+        val temp = File(dir, file.name + ".tmp")
+        try {
+            FileOutputStream(temp).use { out ->
+                BackupArchive.writeBackupZip(payload, media, out)
+            }
+            if (!temp.renameTo(file)) throw IOException("Could not finalize ${file.name}")
+        } catch (e: Exception) {
+            temp.delete()
+            throw e
         }
 
-        // Re-assert the cap (concurrent backup writes could have raced the
-        // pre-prune above and pushed the count back over the limit).
+        // Only after a successful write: enforce the cap (this may delete the
+        // oldest backup, which is safe now that the new one exists).
         DatabaseSnapshots.pruneBackups(dir, prefix = "backup-", keep = MAX_INTERNAL_BACKUPS)
         preferences.setLastInternalBackupAt(System.currentTimeMillis())
         bumpBackupsRevision()
@@ -189,41 +191,63 @@ class BackupManager(
      */
     suspend fun restoreFromFile(zipFile: File) {
         withContext(Dispatchers.IO) {
-            createInternalBackup("pre-restore")
-
-            val staging = File(appContext.cacheDir, "restore-staging-${System.currentTimeMillis()}")
+            // Stage the source first: the safety backup below prunes the
+            // capped backup list and could otherwise delete the very file
+            // being restored (e.g. restoring the oldest internal backup).
+            val sourceStaging =
+                File(appContext.cacheDir, "restore-source-${System.currentTimeMillis()}.zip")
+            zipFile.copyTo(sourceStaging, overwrite = true)
             try {
-                val loaded = BackupArchive.loadBackup(zipFile, staging)
-                val mediaDir = mediaStore.mediaDirectory()
-                mediaDir.mkdirs()
-                loaded.mediaFiles.forEach { (basename, extracted) ->
-                    extracted.copyTo(File(mediaDir, basename), overwrite = true)
-                }
-                val availableBasenames = loaded.mediaFiles.keys +
-                    (mediaDir.listFiles()?.map { it.name }?.toSet().orEmpty())
-                val remapped = BackupArchive.remapMediaPaths(
-                    payload = loaded.payload,
-                    targetMediaDir = mediaDir,
-                    availableBasenames = availableBasenames
-                )
+                createInternalBackup("pre-restore")
 
-                dao.replaceWorkspace(remapped.liveWorkspace)
-                dao.replaceAllSaveSlots(remapped.saveSlots)
-                preferences.restoreAll(remapped.preferences)
-
-                // The restored active slot may not exist in the backup's
-                // slot table (older backup formats); fall back sensibly.
-                val restoredActive = preferences.activeSlotId.first()
-                if (restoredActive.isNullOrBlank() ||
-                    remapped.saveSlots.none { it.id == restoredActive }
-                ) {
-                    preferences.setActiveSlotId(
-                        remapped.saveSlots.firstOrNull { !it.isEmpty }?.id
-                            ?: remapped.saveSlots.firstOrNull()?.id
+                val staging =
+                    File(appContext.cacheDir, "restore-staging-${System.currentTimeMillis()}")
+                val mediaStaging =
+                    File(appContext.cacheDir, "restore-media-${System.currentTimeMillis()}")
+                try {
+                    val loaded = BackupArchive.loadBackup(sourceStaging, staging)
+                    val mediaDir = mediaStore.mediaDirectory()
+                    mediaDir.mkdirs()
+                    mediaStaging.mkdirs()
+                    // Extract media under temp names first; they are copied
+                    // into the media dir only after the DB transaction commits,
+                    // so a failure never overwrites photos for a restore that
+                    // did not happen.
+                    val stagedMedia = loaded.mediaFiles.mapValues { (basename, extracted) ->
+                        File(mediaStaging, basename).also { extracted.copyTo(it, overwrite = true) }
+                    }
+                    val availableBasenames = stagedMedia.keys +
+                        (mediaDir.listFiles()?.map { it.name }?.toSet().orEmpty())
+                    val remapped = BackupArchive.remapMediaPaths(
+                        payload = loaded.payload,
+                        targetMediaDir = mediaDir,
+                        availableBasenames = availableBasenames
                     )
+
+                    // Workspace + slot table commit together.
+                    dao.replaceWorkspaceAndSlots(remapped.liveWorkspace, remapped.saveSlots)
+                    stagedMedia.forEach { (basename, temp) ->
+                        temp.copyTo(File(mediaDir, basename), overwrite = true)
+                    }
+                    preferences.restoreAll(remapped.preferences)
+
+                    // The restored active slot may not exist in the backup's
+                    // slot table (older backup formats); fall back sensibly.
+                    val restoredActive = preferences.activeSlotId.first()
+                    if (restoredActive.isNullOrBlank() ||
+                        remapped.saveSlots.none { it.id == restoredActive }
+                    ) {
+                        preferences.setActiveSlotId(
+                            remapped.saveSlots.firstOrNull { !it.isEmpty }?.id
+                                ?: remapped.saveSlots.firstOrNull()?.id
+                        )
+                    }
+                } finally {
+                    staging.deleteRecursively()
+                    mediaStaging.deleteRecursively()
                 }
             } finally {
-                staging.deleteRecursively()
+                sourceStaging.delete()
             }
         }
     }

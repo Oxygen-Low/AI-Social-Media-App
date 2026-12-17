@@ -106,6 +106,13 @@ object BackupArchive {
     private const val BACKUP_JSON_ENTRY = "backup.json"
     private const val MEDIA_ENTRY_PREFIX = "media/"
 
+    // Decompression limits: a crafted zip must not be able to OOM the app or
+    // fill the cache directory during inspect/restore.
+    private const val MAX_BACKUP_JSON_BYTES = 256L * 1024 * 1024
+    private const val MAX_MEDIA_ENTRY_BYTES = 64L * 1024 * 1024
+    private const val MAX_MEDIA_TOTAL_BYTES = 2L * 1024 * 1024 * 1024
+    private const val MAX_MEDIA_ENTRIES = 5000
+
     fun manifestOf(payload: BackupPayload, mediaFileCount: Int): BackupManifest =
         BackupManifest(
             formatVersion = FORMAT_VERSION,
@@ -196,13 +203,54 @@ object BackupArchive {
         }
     }
 
+    /** Reads at most [MAX_BACKUP_JSON_BYTES] from [input]; rejects larger entries. */
+    private fun readBackupJson(input: java.io.InputStream): String {
+        val buffer = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(chunk)
+            if (read < 0) break
+            total += read
+            if (total > MAX_BACKUP_JSON_BYTES) {
+                throw BackupException("This backup's manifest is too large to be valid.")
+            }
+            buffer.write(chunk, 0, read)
+        }
+        return buffer.toString(Charsets.UTF_8.name())
+    }
+
+    /** Copies one zip entry into [dest], refusing oversized entries. */
+    private fun extractEntry(
+        input: java.io.InputStream,
+        dest: File,
+        maxBytes: Long
+    ): Long {
+        var total = 0L
+        val chunk = ByteArray(64 * 1024)
+        FileOutputStream(dest).use { out ->
+            while (true) {
+                val read = input.read(chunk)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw BackupException("This backup contains an oversized file.")
+                }
+                out.write(chunk, 0, read)
+            }
+        }
+        return total
+    }
+
     /** Reads only the manifest (for the restore confirmation dialog). */
     fun readManifest(zipFile: File): BackupManifest {
         ZipFile(zipFile).use { zip ->
             val entry = zip.getEntry(BACKUP_JSON_ENTRY)
                 ?: throw BackupException("This file is not an AI Social Media backup.")
             val root = try {
-                JSONObject(zip.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) })
+                JSONObject(zip.getInputStream(entry).use { readBackupJson(it) })
+            } catch (e: BackupException) {
+                throw e
             } catch (e: Exception) {
                 throw BackupException("This backup file is corrupt or incomplete.", e)
             }
@@ -221,7 +269,9 @@ object BackupArchive {
             val entry = zip.getEntry(BACKUP_JSON_ENTRY)
                 ?: throw BackupException("This file is not an AI Social Media backup.")
             val root = try {
-                JSONObject(zip.getInputStream(entry).use { it.readBytes().toString(Charsets.UTF_8) })
+                JSONObject(zip.getInputStream(entry).use { readBackupJson(it) })
+            } catch (e: BackupException) {
+                throw e
             } catch (e: Exception) {
                 throw BackupException("This backup file is corrupt or incomplete.", e)
             }
@@ -230,15 +280,23 @@ object BackupArchive {
 
             val mediaFiles = linkedMapOf<String, File>()
             val entries = zip.entries()
+            var totalMediaBytes = 0L
             while (entries.hasMoreElements()) {
                 val zipEntry = entries.nextElement()
                 if (zipEntry.isDirectory) continue
                 if (!zipEntry.name.startsWith(MEDIA_ENTRY_PREFIX)) continue
                 val basename = File(zipEntry.name).name
                 if (basename.isBlank() || basename == "." || basename == "..") continue
+                if (mediaFiles.size >= MAX_MEDIA_ENTRIES) {
+                    throw BackupException("This backup contains too many media files.")
+                }
                 val dest = File(extractDir, basename)
-                zip.getInputStream(zipEntry).use { input ->
-                    FileOutputStream(dest).use { out -> input.copyTo(out) }
+                val written = zip.getInputStream(zipEntry).use { input ->
+                    extractEntry(input, dest, MAX_MEDIA_ENTRY_BYTES)
+                }
+                totalMediaBytes += written
+                if (totalMediaBytes > MAX_MEDIA_TOTAL_BYTES) {
+                    throw BackupException("This backup's media files are too large.")
                 }
                 mediaFiles[basename] = dest
             }
@@ -259,13 +317,20 @@ object BackupArchive {
         targetMediaDir: File,
         availableBasenames: Set<String>
     ): BackupPayload {
+        val mediaDirCanonical = runCatching { targetMediaDir.canonicalPath }.getOrNull()
         fun remap(path: String?): String? {
             if (path.isNullOrBlank()) return null
             val basename = File(path).name
             return when {
                 basename in availableBasenames ->
                     File(targetMediaDir, basename).absolutePath
-                File(path).exists() -> path
+                // Keep a path only if it is a file already inside this
+                // install's media dir. A crafted backup must not be able to
+                // point avatars/images at arbitrary readable files on the
+                // device (they would be loaded and sent to the AI service).
+                runCatching {
+                    File(path).isFile && File(path).canonicalFile.parent == mediaDirCanonical
+                }.getOrDefault(false) -> path
                 else -> null
             }
         }
@@ -346,10 +411,15 @@ object BackupArchive {
         val slots = mutableListOf<SaveSlotEntity>()
         val slotsArr = root.optJSONArray("saveSlots") ?: JSONArray()
         for (i in 0 until slotsArr.length()) {
-            val s = slotsArr.getJSONObject(i)
+            // A malformed slot element must fail as a BackupException before
+            // the restore starts replacing data, not as a raw JSONException.
+            val s = slotsArr.optJSONObject(i)
+                ?: throw BackupException("This backup's save-slot data is corrupt.")
             slots.add(
                 SaveSlotEntity(
-                    id = s.getString("id"),
+                    id = s.optString("id").ifBlank {
+                        throw BackupException("This backup's save-slot data is corrupt.")
+                    },
                     slotNumber = s.optInt("slotNumber", i + 1),
                     title = s.optString("title", ""),
                     notes = s.optString("notes", ""),
