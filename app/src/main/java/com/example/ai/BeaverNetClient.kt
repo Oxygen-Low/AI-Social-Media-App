@@ -270,10 +270,10 @@ class BeaverNetClient(
 
     private class BeaverHttpException(
         val kind: BeaverErrorKind,
-        val httpCode: Int,
+        httpCode: Int,
         val retryAfterSeconds: Long?,
         detail: String = ""
-    ) : IOException(("HTTP $httpCode $detail").trim())
+    ) : ProviderHttpException(httpCode, ("HTTP $httpCode $detail").trim())
 
     /** One model's failure, keeping the underlying cause for the aggregate error. */
     private data class ModelFailure(val model: String, val kind: BeaverErrorKind, val detail: String)
@@ -349,7 +349,9 @@ class BeaverNetClient(
                 attemptedAnyModel = true
                 try {
                     val content = withTimeout(ATTEMPT_TIMEOUT_MS) {
-                        postChatCompletion(model, key, messages, imageBitmap, maxTokens)
+                        retryProviderRequest("BeaverNet completion") {
+                            postChatCompletion(model, key, messages, imageBitmap, maxTokens)
+                        }
                     }
                     val json = extractJsonObject(content)
                     // The envelope parsed, but the inner content must also be
@@ -482,14 +484,14 @@ class BeaverNetClient(
                 var receivedDelta = false
                 try {
                     withTimeout(ATTEMPT_TIMEOUT_MS) {
-                        streamChatCompletion(model, key, messages) { delta ->
-                            receivedDelta = true
-                            buffer.append(delta)
-                            // Cap the per-delta full-buffer snapshots: copying
-                            // the whole reply on every token is O(n²) and
-                            // unbounded for a runaway reply.
-                            if (buffer.length <= MAX_STREAM_SNAPSHOT_CHARS) {
-                                onPartial(buffer.toString())
+                        retryProviderRequest("BeaverNet stream", canReplay = { !receivedDelta }) {
+                            streamChatCompletion(model, key, messages) { delta ->
+                                receivedDelta = true
+                                buffer.append(delta)
+                                // Cap full-buffer snapshots to bound copying on long replies.
+                                if (buffer.length <= MAX_STREAM_SNAPSHOT_CHARS) {
+                                    onPartial(buffer.toString())
+                                }
                             }
                         }
                     }

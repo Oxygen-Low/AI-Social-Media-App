@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.example.BuildConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -20,16 +21,24 @@ import java.net.URL
  * Without a user API key the documented anonymous key is used, which lands
  * in the lowest-priority queue (slow); see Global Settings > API Keys.
  */
-class AiHordeClient(private val apiKeyProvider: suspend () -> String) {
+class AiHordeClient internal constructor(
+    private val apiKeyProvider: suspend () -> String,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val connectionFactory: (URL) -> HttpURLConnection
+) {
+    constructor(apiKeyProvider: suspend () -> String) :
+        this(apiKeyProvider, Dispatchers.IO, { it.openConnection() as HttpURLConnection })
 
     suspend fun generateImage(
         prompt: String,
         width: Int = 640,
         height: Int = 640,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS
-    ): Bitmap = withContext(Dispatchers.IO) {
+    ): Bitmap = withContext(ioDispatcher) {
         val apiKey = apiKeyProvider().trim().ifBlank { ANONYMOUS_KEY }
-        val requestId = submit(prompt, width, height, apiKey)
+        val requestId = retryProviderRequest("AI Horde submit") {
+            submit(prompt, width, height, apiKey)
+        }
         awaitGeneration(requestId, apiKey, timeoutMs)
     }
 
@@ -59,7 +68,7 @@ class AiHordeClient(private val apiKeyProvider: suspend () -> String) {
             val code = connection.responseCode
             val text = readBody(connection)
             if (code !in 200..299) {
-                throw IOException("AI Horde rejected the image request (HTTP $code): ${errorDetail(text)}")
+                throw ProviderHttpException(code, "AI Horde rejected the image request (HTTP $code): ${errorDetail(text)}")
             }
             val id = JSONObject(text).optString("id").trim()
             if (id.isBlank()) throw IOException("AI Horde did not return a generation id.")
@@ -76,12 +85,14 @@ class AiHordeClient(private val apiKeyProvider: suspend () -> String) {
             // One transient 429/503/network blip must not kill a generation
             // that keeps running server-side: retry with backoff.
             val check = try {
-                httpGetJson("$API_BASE/generate/check/$requestId", apiKey).also {
-                    checkFailures = 0
-                }
+                retryProviderRequest("AI Horde check", deadlineMs) {
+                    httpGetJson("$API_BASE/generate/check/$requestId", apiKey)
+                }.also { checkFailures = 0 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // The request already exhausted its own 400/404 retry budget.
+                if (e is ProviderHttpException && e.isRetryableRequestError) throw e
                 checkFailures++
                 if (checkFailures >= MAX_POLL_FAILURES ||
                     System.currentTimeMillis() >= deadlineMs
@@ -112,14 +123,18 @@ class AiHordeClient(private val apiKeyProvider: suspend () -> String) {
         // for a moment. Re-poll briefly instead of failing the whole job.
         var attempts = 0
         while (true) {
-            val status = httpGetJson("$API_BASE/generate/status/$requestId", apiKey)
+            val status = retryProviderRequest("AI Horde status", deadlineMs) {
+                httpGetJson("$API_BASE/generate/status/$requestId", apiKey)
+            }
             if (status.optBoolean("faulted", false)) {
                 throw IOException("AI Horde generation faulted before finishing.")
             }
             val imageUrl = status.optJSONArray("generations")
                 ?.optJSONObject(0)?.optString("img").orEmpty()
             if (imageUrl.isNotBlank()) {
-                return downloadImage(imageUrl)
+                return retryProviderRequest("AI Horde download", deadlineMs) {
+                    downloadImage(imageUrl)
+                }
             }
             attempts++
             if (attempts >= MAX_STATUS_RETRIES || System.currentTimeMillis() >= deadlineMs) {
@@ -135,7 +150,7 @@ class AiHordeClient(private val apiKeyProvider: suspend () -> String) {
             connection.connect()
             val code = connection.responseCode
             if (code !in 200..299) {
-                throw IOException("Downloading the AI Horde image failed (HTTP $code).")
+                throw ProviderHttpException(code, "Downloading the AI Horde image failed (HTTP $code).")
             }
             val bytes = connection.inputStream.use { it.readBytes() }
             return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
@@ -152,7 +167,7 @@ class AiHordeClient(private val apiKeyProvider: suspend () -> String) {
             val code = connection.responseCode
             val text = readBody(connection)
             if (code !in 200..299) {
-                throw IOException("AI Horde request failed (HTTP $code): ${errorDetail(text)}")
+                throw ProviderHttpException(code, "AI Horde request failed (HTTP $code): ${errorDetail(text)}")
             }
             return JSONObject(text)
         } finally {
@@ -161,7 +176,7 @@ class AiHordeClient(private val apiKeyProvider: suspend () -> String) {
     }
 
     private fun openConnection(url: String, apiKey: String?, method: String): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
+        connectionFactory(URL(url)).apply {
             requestMethod = method
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
