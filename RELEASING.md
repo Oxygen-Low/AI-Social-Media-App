@@ -84,7 +84,8 @@ release:
 `.github/workflows/release.yml` then:
 
 1. Looks at the latest stable GitHub Release. `versionName` becomes the next
-   patch (`1.2.3` → `1.2.4`; the very first release is `1.0.0`), and
+   patch (`1.2.3` → `1.2.4`) or `releaseBaseVersion` from `gradle.properties`,
+   whichever is higher. Local builds default to that base version.
    `versionCode` becomes the previous release's `versionCode` + 1, starting at
    `1` when no release exists yet. Both strictly increase, which Android
    requires for in-place updates — never override `versionCode` with a

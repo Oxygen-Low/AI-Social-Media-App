@@ -10,7 +10,8 @@ plugins {
 // (tag or auto-bumped version) and VERSION_CODE (previous release's code + 1,
 // starting at 1 when there are no releases yet; strictly increasing for updates).
 val releaseVersionName =
-  providers.environmentVariable("VERSION_NAME").orNull?.takeIf { it.isNotBlank() } ?: "1.0.0"
+  providers.environmentVariable("VERSION_NAME").orNull?.takeIf { it.isNotBlank() }
+    ?: providers.gradleProperty("releaseBaseVersion").get()
 val releaseVersionCode =
   providers.environmentVariable("VERSION_CODE").orNull?.toIntOrNull() ?: 1
 

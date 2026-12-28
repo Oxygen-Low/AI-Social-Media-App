@@ -4,7 +4,7 @@ name: Release
 # in-app auto-updater (com.example.update.AppUpdateRepository) can quick-install.
 #
 #  - Push to main: publishes automatically. versionName is the latest stable
-#      release bumped by one patch (first release: 1.0.0) and versionCode is
+#      release bumped by one patch, at least releaseBaseVersion. versionCode is
 #      the previous release's versionCode + 1 (first release: 1). versionCode
 #      must strictly increase, which Android requires for in-place updates.
 #  - Push a version tag:  git tag v1.2.3 && git push origin v1.2.3
@@ -89,16 +89,17 @@ jobs:
             echo "No previous stable release found; this will be the first release."
           fi
 
-          # versionName: explicit tag wins, then a manual input, then a patch
-          # bump of the latest stable release (first release -> 1.0.0).
+          # Explicit tags and manual inputs override automatic versioning.
           if [ "$REF_TYPE" = "tag" ]; then
             VERSION_NAME="${REF_NAME#v}"
           elif [ -n "$INPUT_VERSION_NAME" ]; then
             VERSION_NAME="$INPUT_VERSION_NAME"
-          elif [[ "$LATEST_VERSION_NAME" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            VERSION_NAME="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
           else
-            VERSION_NAME="1.0.0"
+            VERSION_NAME="$(sed -n 's/^releaseBaseVersion=//p' gradle.properties | tr -d '\r')"
+            if [[ "$LATEST_VERSION_NAME" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              NEXT_PATCH="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
+              VERSION_NAME="$(printf '%s\n' "$VERSION_NAME" "$NEXT_PATCH" | sort -V | tail -n 1)"
+            fi
           fi
 
           # Auto-bumped names must not reuse a tag that already exists.
