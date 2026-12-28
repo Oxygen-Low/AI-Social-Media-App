@@ -107,8 +107,19 @@ private val TOP_TABS = listOf(
 )
 
 class MainActivity : ComponentActivity() {
+    private var oxygenReturn by mutableStateOf<android.net.Uri?>(null)
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        if (intent.data?.scheme == "aisocialmedia") oxygenReturn = intent.data
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent.data?.scheme == "aisocialmedia") {
+            oxygenReturn = intent.data
+            intent.data = null
+        }
 
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -150,14 +161,14 @@ class MainActivity : ComponentActivity() {
             }
 
             AiSocialMediaTheme(themeOption = activeTheme) {
-                AiSocialMediaApp(viewModel = viewModel)
+                AiSocialMediaApp(viewModel, oxygenReturn) { oxygenReturn = null }
             }
         }
     }
 }
 
 @Composable
-private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
+private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel, callback: android.net.Uri?, consumed: () -> Unit) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
@@ -250,6 +261,18 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
             popUpTo(ROUTE_MENU) { inclusive = false }
             launchSingleTop = true
         }
+    }
+
+    var oxygenKind by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(callback) {
+        if (callback != null && oxygenKind == null) oxygenKind = "character"
+    }
+    oxygenKind?.let { kind ->
+        com.example.ui.screens.OxygenImportDialog(
+            kind, characters, callback, consumed, viewModel::importOxygen,
+            onClose = { oxygenKind = null },
+            onNewSave = openSimulatorFeed
+        )
     }
 
     val navigateToTab: (String) -> Unit = { route ->
@@ -411,6 +434,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
 
                     composable(ROUTE_CAST) {
                         CastDirectoryScreen(
+                            onImport = { oxygenKind = "character" },
                             characters = characters,
                             onOpenCharacter = { charId -> navController.navigate("character/$charId") },
                             onOpenChat = { charId -> navController.navigate("chat/$charId") },
@@ -516,6 +540,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             statusMessage = menuStatusMessage,
                             onClearStatusMessage = { viewModel.clearMenuStatusMessage() },
                             onResumeFeed = openSimulatorFeed,
+                            onImport = { oxygenKind = "universe" },
                             onOpenGlobalSettings = { navController.navigate(ROUTE_SETTINGS) },
                             onUpdateUniverseDescription = { viewModel.updateUniverseDescription(it) },
                             onSaveToSlot = { slotId -> viewModel.saveToSlot(slotId) },

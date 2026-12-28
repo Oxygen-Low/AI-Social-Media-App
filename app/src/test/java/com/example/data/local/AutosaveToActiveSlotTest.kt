@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.SocialAiService
 import com.example.data.AiSocialMediaRepository
+import com.example.data.OxygenItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -52,6 +53,53 @@ class AutosaveToActiveSlotTest {
             ),
             backupManager = BackupManager(context, dao, mediaStore, prefs)
         )
+    }
+
+    private val maya = OxygenItem("maya", false, "Maya", "Maya", "Artist", "Loves ink")
+    private val world = OxygenItem("world", true, "Harbor", "Harbor", "A port", "Tides")
+
+    @Test
+    fun repeatedUniverseImportsCreateDistinctSavesAndKeepOriginalTimeline() = runBlocking {
+        seedWorld()
+        repository.importOxygen(db, listOf(world, maya))
+        val first = checkNotNull(prefs.activeSlotId.first())
+        assertTrue(first != "slot_1")
+        assertTrue(dao.getAllPostsOnce().isEmpty())
+        assertEquals("Harbor\n\nA port\n\nTides", dao.getUserProfileOnce()?.universeDescription)
+        assertEquals("Loves ink", dao.getAllCharactersOnce().single().loreDescription)
+        repository.importOxygen(db, listOf(world))
+        assertTrue(first != prefs.activeSlotId.first())
+        assertEquals(3, dao.getAllSaveSlotsOnce().size)
+        assertTrue(dao.getAllCharactersOnce().isEmpty())
+        repository.loadSlot(first)
+        assertEquals("Maya", dao.getAllCharactersOnce().single().name)
+        repository.loadSlot("slot_1")
+        assertEquals("post_1", dao.getAllPostsOnce().single().id)
+        assertEquals("char_1", dao.getAllCharactersOnce().single().id)
+        assertEquals(DEFAULT_UNIVERSE_DESCRIPTION, dao.getUserProfileOnce()?.universeDescription)
+    }
+
+    @Test
+    fun characterImportKeepsActiveSlotAndResolvesDuplicateHandles() = runBlocking {
+        seedWorld()
+        repository.importOxygen(db, listOf(maya, maya.copy(id = "another")))
+        assertEquals("slot_1", prefs.activeSlotId.first())
+        assertEquals(setOf("maya", "maya_2", "maya_3"), activeSlotSnapshot().characters.map { it.username }.toSet())
+        assertEquals(1, activeSlotSnapshot().posts.size)
+    }
+
+    @Test
+    fun failedUniverseWriteRollsBackWorkspaceAndActiveSlot() = runBlocking {
+        seedWorld()
+        db.openHelper.writableDatabase.execSQL(
+            "CREATE TRIGGER reject_import BEFORE INSERT ON save_slots " +
+                "WHEN NEW.title = 'Harbor' BEGIN SELECT RAISE(ABORT, 'Rejected'); END"
+        )
+        assertTrue(runCatching { repository.importOxygen(db, listOf(world, maya)) }.isFailure)
+        assertEquals("slot_1", prefs.activeSlotId.first())
+        assertEquals(1, dao.getAllSaveSlotsOnce().size)
+        assertEquals("char_1", dao.getAllCharactersOnce().single().id)
+        assertEquals("post_1", dao.getAllPostsOnce().single().id)
     }
 
     @After

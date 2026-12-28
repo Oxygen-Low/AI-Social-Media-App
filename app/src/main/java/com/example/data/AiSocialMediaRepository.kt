@@ -3,6 +3,9 @@ package com.example.data
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
+import androidx.room.withTransaction
+import com.example.data.local.AiSocialMediaDatabase
+import kotlinx.coroutines.NonCancellable
 import com.example.ai.AiMemory
 import com.example.ai.AiMemoryBudget
 import com.example.ai.AiMemorySnapshot
@@ -1014,6 +1017,97 @@ class AiSocialMediaRepository(
             preferences.setActiveSlotId(slotId)
             backupAfterSlotSave()
             updated
+        }
+    }
+
+    suspend fun importOxygen(
+        database: AiSocialMediaDatabase,
+        items: List<OxygenItem>
+    ): Int {
+        require(items.isNotEmpty() && items.all { it.name.isNotBlank() })
+        require(items.count { it.universe } <= 1)
+        val universe = items.firstOrNull { it.universe }
+        val cast = items.filterNot { it.universe }
+        val epoch = currentWorkspaceEpoch()
+        val portraits = mutableMapOf<String, String>()
+        var committed = false
+        try {
+            for (item in cast.filter { it.image.isNotBlank() }) {
+                try {
+                    val bitmap = OxygenLibrary.portrait(item.image) ?: continue
+                    try {
+                        portraits[item.id] = mediaStore.saveBitmap(bitmap, "portrait")
+                    } finally {
+                        bitmap.recycle()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // A missing or expired image should never block the text import.
+                }
+            }
+            slotSaveMutex.withLock {
+                check(currentWorkspaceEpoch() == epoch)
+                val previous = preferences.activeSlotId.first()
+                withContext(NonCancellable) {
+                    try {
+                        database.withTransaction {
+                            val user = checkNotNull(dao.getUserProfileOnce())
+                            var next = (dao.getAllSaveSlotsOnce().maxOfOrNull { it.slotNumber } ?: 0) + 1
+                            suspend fun allocate(title: String): String {
+                                val id = "slot_${UUID.randomUUID()}"
+                                dao.upsertSaveSlot(SaveSlotEntity(id, next++, title))
+                                return id
+                            }
+                            val current = previous ?: allocate("Timeline $next")
+                            val used = mutableSetOf(user.username.lowercase().removePrefix("@"))
+                            if (universe == null) {
+                                dao.getAllCharactersOnce().forEach { used.add(it.username.lowercase().removePrefix("@")) }
+                            }
+                            val characters = cast.mapIndexed { index, item ->
+                                val base = sanitizeUsername(item.handle.ifBlank { item.name })
+                                var handle = base
+                                var suffix = 2
+                                while (!used.add(handle)) handle = "${base}_${suffix++}"
+                                AiCharacterEntity(
+                                    id = "char_${UUID.randomUUID()}", name = item.name.trim(),
+                                    username = handle, bio = item.bio.trim(), loreDescription = item.lore.trim(),
+                                    avatarPath = portraits[item.id], accentIndex = index % 6, isUserCreated = true
+                                )
+                            }
+                            fun description(world: OxygenItem) = listOf(world.name, world.bio, world.lore)
+                                .map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString("\n\n")
+                            val destination = if (universe == null) {
+                                dao.upsertCharacters(characters)
+                                current
+                            } else {
+                                checkNotNull(writeCurrentSnapshotToSlotLocked(current, activateSlot = false))
+                                dao.replaceWorkspace(WorkspaceSnapshot(
+                                    userProfile = user.copy(universeDescription = description(universe)),
+                                    characters = characters, posts = emptyList(), comments = emptyList(),
+                                    messages = emptyList(), themeName = preferences.activeTheme.first().name
+                                ))
+                                allocate(universe.name.trim())
+                            }
+                            checkNotNull(writeCurrentSnapshotToSlotLocked(destination, activateSlot = false))
+                            preferences.clearPostSuggestions()
+                            if (previous != destination) preferences.setActiveSlotId(destination)
+                        }
+                        committed = true
+                    } catch (e: Exception) {
+                        preferences.setActiveSlotId(previous)
+                        throw e
+                    }
+                    if (universe != null) {
+                        bumpWorkspaceEpoch()
+                        invalidateDayCache()
+                    }
+                    backupAfterSlotSave()
+                }
+            }
+            return cast.count { it.image.isNotBlank() && it.id !in portraits }
+        } finally {
+            if (!committed) portraits.values.forEach { mediaStore.deleteFile(it) }
         }
     }
 

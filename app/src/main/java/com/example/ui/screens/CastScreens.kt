@@ -81,6 +81,7 @@ fun CastDirectoryScreen(
     onOpenCharacter: (String) -> Unit,
     onOpenChat: (String) -> Unit,
     onCreateCharacterClick: () -> Unit,
+    onImport: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val ext = LocalAiSocialMediaColors.current
@@ -122,6 +123,7 @@ fun CastDirectoryScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    TextButton(onClick = onImport) { Text("Import from Oxygen Low’s Software") }
                 }
 
                 LazyColumn(

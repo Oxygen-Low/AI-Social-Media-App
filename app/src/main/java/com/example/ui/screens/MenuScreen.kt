@@ -99,6 +99,7 @@ fun MenuScreen(
     onLoadSlot: (slotId: String, saveCurrentFirst: Boolean) -> Unit,
     onStartFreshInSlot: (slotId: String, title: String, notes: String, universeDescription: String, mode: NewSlotMode) -> Unit,
     onCreateNewSlot: (title: String, notes: String, universeDescription: String, mode: NewSlotMode) -> Unit,
+    onImport: () -> Unit = {},
     onRenameSlot: (slotId: String, newTitle: String, newNotes: String) -> Unit,
     onDuplicateSlot: (slotId: String) -> Unit,
     onDeleteOrClearSlot: (slotId: String) -> Unit,
@@ -428,6 +429,9 @@ fun MenuScreen(
                     }
                 }
 
+                item {
+                    FilledTonalButton(onClick = onImport) { Text("Import from Oxygen Low’s Software") }
+                }
                 items(saveSlots, key = { it.id }) { slot ->
                     val isActive = slot.id == activeSlotId
                     SaveSlotCard(
@@ -514,6 +518,10 @@ fun MenuScreen(
     if (showCreateSlotDialog) {
         NewSlotDialog(
             dialogTitle = "Create New Save Slot",
+            onImport = {
+                showCreateSlotDialog = false
+                onImport()
+            },
             defaultTitle = "Timeline ${(saveSlots.maxOfOrNull { it.slotNumber } ?: 0) + 1}",
             defaultUniverse = userProfile?.universeDescription ?: DEFAULT_UNIVERSE_DESCRIPTION,
             onDismiss = { showCreateSlotDialog = false },
@@ -953,6 +961,7 @@ private fun SaveSlotCard(
 @Composable
 private fun NewSlotDialog(
     dialogTitle: String,
+    onImport: (() -> Unit)? = null,
     defaultTitle: String,
     defaultUniverse: String,
     onDismiss: () -> Unit,
@@ -971,6 +980,9 @@ private fun NewSlotDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (onImport != null) {
+                    FilledTonalButton(onClick = onImport) { Text("Import from Oxygen Low’s Software") }
+                }
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },

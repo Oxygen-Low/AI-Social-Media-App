@@ -757,6 +757,14 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    suspend fun importOxygen(items: List<com.example.data.OxygenItem>): Int {
+        val newSave = items.any { it.universe }
+        if (newSave) cancelAllGenerations()
+        val missing = repository.importOxygen(database, items)
+        if (newSave) resetFeedWindow()
+        return missing
+    }
+
     fun createNewSlot(
         title: String,
         notes: String,
