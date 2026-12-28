@@ -204,6 +204,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         _streamingDmText.value = null
         _eventModalState.value = EventModalState.Closed
         _regeneratingHistoryId.value = null
+        _regeneratingPosts.value = emptySet()
         _generatingTitleFor.value = null
         _proactiveDmLoading.value = false
         eventJob = null
@@ -474,6 +475,9 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         _d20Reveal.value = null
     }
 
+    private val _regeneratingPosts = MutableStateFlow<Set<String>>(emptySet())
+    val regeneratingPosts = _regeneratingPosts.asStateFlow()
+
     private val _regeneratingHistoryId = MutableStateFlow<String?>(null)
     val regeneratingHistoryId: StateFlow<String?> = _regeneratingHistoryId.asStateFlow()
 
@@ -538,8 +542,8 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
             event.isActivelyGenerating() || regenerating != null ||
                 generatingTitle != null || proactive || suggestions.isLoading
         },
-        combine(generationProgress, imageQueuePositions) { progress, queuedImages ->
-            progress != null || queuedImages.isNotEmpty()
+        combine(generationProgress, imageQueuePositions, regeneratingPosts) { progress, queuedImages, posts ->
+            progress != null || queuedImages.isNotEmpty() || posts.isNotEmpty()
         },
         _beaverKeyIssueMessage
     ) { taskLoading, eventLoading, mediaLoading, pausedForKey ->
@@ -1427,7 +1431,34 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    fun regeneratePost(postId: String, confirmedReplies: Boolean) {
+        if (postId in regeneratingPosts.value || _rewinding.value) return
+        if (_threadTaskState.value is AiTaskState.Loading || generationProgress.value?.isTextPhase == true) {
+            android.widget.Toast.makeText(getApplication<Application>(),
+                "Wait for the current replies to finish.", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        _regeneratingPosts.value += postId
+        val epoch = repository.currentWorkspaceEpoch()
+        launchGeneration {
+            try {
+                repository.regeneratePost(postId, confirmedReplies, selectedTag.value)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Regeneration failed for $postId", e)
+                if (repository.currentWorkspaceEpoch() == epoch) {
+                    android.widget.Toast.makeText(getApplication<Application>(),
+                        "Couldn’t regenerate post. Try again.", android.widget.Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                _regeneratingPosts.value -= postId
+            }
+        }
+    }
+
     fun retryPostImage(postId: String) {
+        if (postId in regeneratingPosts.value) return
         launchGeneration {
             try {
                 repository.retryPostImageGeneration(postId)
@@ -1859,7 +1890,7 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     // and delivers it via proactiveDmEvents (handled in init).
 
     fun sendCommentReply(postId: String, replyText: String) {
-        if (replyText.isBlank() || _threadTaskState.value is AiTaskState.Loading) return
+        if (postId in regeneratingPosts.value || replyText.isBlank() || _threadTaskState.value is AiTaskState.Loading) return
         launchGeneration {
             _threadTaskState.value = AiTaskState.Loading("Waiting for AI reply...")
             try {

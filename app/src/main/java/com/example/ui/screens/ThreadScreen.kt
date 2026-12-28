@@ -82,6 +82,8 @@ fun ThreadScreen(
     onLikePost: (String) -> Unit,
     onRepost: (String) -> Unit,
     onRetryImage: (String) -> Unit,
+    regeneratingPosts: Set<String>,
+    onRegeneratePost: (String, Boolean) -> Unit,
     onSendReply: (String) -> Unit,
     onDismissError: () -> Unit,
     imageQueuePositions: Map<String, Int> = emptyMap(),
@@ -98,6 +100,7 @@ fun ThreadScreen(
         postDetails?.comments?.firstOrNull { it.id == replyingToCommentId }
     }
     val replyFocusRequester = remember { FocusRequester() }
+    val regenerating = postDetails?.post?.id in regeneratingPosts
     val isSending = threadTaskState is AiTaskState.Loading
 
     val activeMentionToken = remember(replyValue) {
@@ -136,7 +139,7 @@ fun ThreadScreen(
             )
         },
         bottomBar = {
-            Column(
+            if (!regenerating) Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
@@ -286,6 +289,8 @@ fun ThreadScreen(
                             },
                             onLikeClick = { onLikePost(postDetails.post.id) },
                             onRepostClick = { onRepost(postDetails.post.id) },
+                            regenerating = regenerating,
+                            onRegeneratePost = onRegeneratePost,
                             onRetryImageClick = { onRetryImage(postDetails.post.id) },
                             onDeleteClick = null,
                             imageQueuePosition = imageQueuePositions[postDetails.post.id],
@@ -294,6 +299,7 @@ fun ThreadScreen(
                         )
                     }
 
+                    if (regenerating) return@LazyColumn
                     item(key = "thread_status") {
                         AnimatedVisibility(visible = threadTaskState is AiTaskState.Loading) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())

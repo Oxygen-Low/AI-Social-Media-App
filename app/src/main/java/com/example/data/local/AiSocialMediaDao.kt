@@ -290,6 +290,25 @@ interface AiSocialMediaDao {
     @Query("DELETE FROM history_entries")
     suspend fun clearAllHistoryEntries()
 
+    /** Build the replacement inside the transaction so new commenter accounts roll back too. */
+    @Transaction
+    suspend fun replaceAiPost(
+        original: SocialPostEntity,
+        confirmedReplies: Boolean,
+        build: suspend () -> Pair<SocialPostEntity, List<PostCommentEntity>>
+    ) {
+        val current = getPostOnce(original.id)
+        check(current != null && !current.isUserAuthor && current.authorId == original.authorId &&
+            current.textContent == original.textContent) { "The original post changed." }
+        check(confirmedReplies || getCommentsForPostOnce(original.id).none { it.isUserAuthor }) {
+            "A reply was added. Try regenerating again to confirm."
+        }
+        val (post, comments) = build()
+        deleteCommentsForPost(original.id)
+        updatePostRow(post.copy(checkpoint = current.checkpoint))
+        upsertComments(comments.map { it.copy(checkpoint = current.checkpoint) })
+    }
+
     /** Deletes a post with everything that only exists because of it. */
     @Transaction
     suspend fun deletePostCascade(postId: String) {

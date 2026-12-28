@@ -176,6 +176,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
     val feedTaskState by viewModel.feedTaskState.collectAsStateWithLifecycle()
     val composeTaskState by viewModel.composeTaskState.collectAsStateWithLifecycle()
     val postSuggestionsState by viewModel.postSuggestionsState.collectAsStateWithLifecycle()
+    val regeneratingPosts by viewModel.regeneratingPosts.collectAsStateWithLifecycle()
     val threadTaskState by viewModel.threadTaskState.collectAsStateWithLifecycle()
     val chatTaskState by viewModel.chatTaskState.collectAsStateWithLifecycle()
     val streamingDmText by viewModel.streamingDmText.collectAsStateWithLifecycle()
@@ -392,6 +393,8 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             onOpenProfile = { navigateToTab(ROUTE_PROFILE) },
                             onLikePost = { postId -> viewModel.toggleLike(postId) },
                             onRepost = { postId -> viewModel.toggleRepost(postId) },
+                            regeneratingPosts = regeneratingPosts,
+                            onRegeneratePost = viewModel::regeneratePost,
                             onRetryPostImage = { postId -> viewModel.retryPostImage(postId) },
                             onDeletePost = { postId -> viewModel.deletePost(postId) },
                             onPublishPost = { text, uri, tag, onDone ->
@@ -591,6 +594,8 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             onMentionClick = openMentionTarget,
                             onLikePost = { viewModel.toggleLike(it) },
                             onRepost = { viewModel.toggleRepost(it) },
+                            regeneratingPosts = regeneratingPosts,
+                            onRegeneratePost = viewModel::regeneratePost,
                             onRetryImage = { viewModel.retryPostImage(it) },
                             onSendReply = { reply -> viewModel.sendCommentReply(postId, reply) },
                             onDismissError = { viewModel.clearThreadError() },
@@ -665,6 +670,8 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             onOpenPost = { postId -> navController.navigate("thread/$postId") },
                             onLikePost = { viewModel.toggleLike(it) },
                             onRepost = { viewModel.toggleRepost(it) },
+                            regeneratingPosts = regeneratingPosts,
+                            onRegeneratePost = viewModel::regeneratePost,
                             onRetryImage = { viewModel.retryPostImage(it) },
                             errorMessage = characterDetailError,
                             onDismissError = { viewModel.clearCharacterDetailError() }

@@ -213,6 +213,8 @@ fun CharacterDetailScreen(
     onLikePost: (String) -> Unit,
     onRepost: (String) -> Unit,
     onRetryImage: (String) -> Unit,
+    regeneratingPosts: Set<String>,
+    onRegeneratePost: (String, Boolean) -> Unit,
     modifier: Modifier = Modifier,
     errorMessage: String? = null,
     onDismissError: () -> Unit = {}
@@ -425,6 +427,8 @@ fun CharacterDetailScreen(
                                 onAuthorClick = {},
                                 onLikeClick = { onLikePost(item.post.id) },
                                 onRepostClick = { onRepost(item.post.id) },
+                                regenerating = item.post.id in regeneratingPosts,
+                                onRegeneratePost = onRegeneratePost,
                                 onRetryImageClick = { onRetryImage(item.post.id) },
                                 onDeleteClick = null
                             )

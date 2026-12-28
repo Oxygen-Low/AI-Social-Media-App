@@ -73,6 +73,37 @@ class PublishPostFlowTest {
     }
 
     @Test
+    fun failedRegenerationKeepsPostAndReplies() = runBlocking {
+        seedUserAndCast()
+        val post = SocialPostEntity("post", "char_maya", false, "Original")
+        val reply = PostCommentEntity("reply", post.id, "me", true, "Me", "me", textContent = "Hi")
+        dao.upsertPost(post)
+        dao.upsertComment(reply)
+        val result = runCatching { repository.regeneratePost(post.id, confirmedReplies = true) }
+        assertTrue(result.isFailure)
+        assertEquals(post, dao.getPostOnce(post.id))
+        assertEquals(listOf(reply), dao.getCommentsForPostOnce(post.id))
+    }
+
+    @Test
+    fun replacementRequiresConsentAndPreservesTimelinePosition() = runBlocking {
+        val post = SocialPostEntity("post", "char_maya", false, "Original", createdAt = 60,
+            dayIndex = 2, checkpoint = 7)
+        val reply = PostCommentEntity("reply", post.id, "me", true, "Me", "me", textContent = "Hi")
+        val fresh = post.copy(textContent = "Fresh", checkpoint = null)
+        val comment = reply.copy(id = "fresh", isUserAuthor = false, textContent = "New", dayIndex = 2)
+        dao.upsertPosts(listOf(post.copy(id = "before", createdAt = 90), post, post.copy(id = "after", createdAt = 10)))
+        dao.upsertComment(reply)
+        val result = runCatching { dao.replaceAiPost(post, false) { fresh to listOf(comment) } }
+        assertTrue(result.isFailure)
+        assertEquals(listOf(reply), dao.getCommentsForPostOnce(post.id))
+        dao.replaceAiPost(post, true) { fresh to listOf(comment) }
+        assertEquals(listOf("before", "post", "after"), dao.getAllPostsOnce().map { it.id })
+        assertEquals(fresh.copy(checkpoint = 7), dao.getPostOnce(post.id))
+        assertEquals(listOf(comment.copy(checkpoint = 7)), dao.getCommentsForPostOnce(post.id))
+    }
+
+    @Test
     fun publishingWithReactionsDisabledSkipsDayGeneration() {
         runBlocking {
             seedUserAndCast()

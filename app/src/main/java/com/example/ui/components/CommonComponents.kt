@@ -39,6 +39,11 @@ import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -162,6 +167,8 @@ fun SocialPostCard(
     onRepostClick: () -> Unit,
     onRetryImageClick: () -> Unit,
     onDeleteClick: (() -> Unit)?,
+    regenerating: Boolean = false,
+    onRegeneratePost: (String, Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
     showTrendingTags: Boolean = true,
     imageQueuePosition: Int? = null,
@@ -170,6 +177,10 @@ fun SocialPostCard(
 ) {
     val ext = LocalAiSocialMediaColors.current
     val post = item.post
+    if (regenerating) {
+        PostSkeleton(modifier)
+        return
+    }
     val imageStatus = runCatching { ImageStatus.valueOf(post.imageStatus) }
         .getOrDefault(ImageStatus.NONE)
 
@@ -230,6 +241,10 @@ fun SocialPostCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+
+                if (!post.isUserAuthor) {
+                    PostOptionsMenu(item, imageStatus != ImageStatus.GENERATING, onRegeneratePost)
                 }
 
                 if (onDeleteClick != null) {
@@ -608,7 +623,77 @@ fun GenerationProgressCard(
 }
 
 @Composable
-private fun ShimmerPhotoPlaceholder(queuePosition: Int? = null) {
+private fun PostOptionsMenu(
+    item: PostWithDetails,
+    canRegenerate: Boolean,
+    onRegeneratePost: (String, Boolean) -> Unit
+) {
+    val id = item.post.id
+    var expanded by rememberSaveable(id) { mutableStateOf(false) }
+    var confirming by rememberSaveable(id) { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }, modifier = Modifier.testTag("post_options_$id")) {
+            Icon(Icons.Filled.MoreVert, contentDescription = "Post options",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text("Regenerate post") },
+                leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null) },
+                enabled = canRegenerate,
+                onClick = {
+                    expanded = false
+                    if (item.comments.any { it.isUserAuthor }) confirming = true
+                    else onRegeneratePost(id, false)
+                }
+            )
+        }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Regenerate post?") },
+            text = { Text("This will replace the post and delete all comments, including your replies.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = false
+                    onRegeneratePost(id, true)
+                }, enabled = canRegenerate) { Text("Regenerate") }
+            },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun PostSkeleton(modifier: Modifier) {
+    val brush = shimmerBrush()
+    val bar = Modifier.height(14.dp).clip(RoundedCornerShape(7.dp)).background(brush)
+    Surface(
+        modifier = modifier.fillMaxWidth().semantics { contentDescription = "Regenerating post" },
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, LocalAiSocialMediaColors.current.cardBorder)
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(44.dp).clip(CircleShape).background(brush))
+                Spacer(Modifier.width(12.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(bar.fillMaxWidth(.5f))
+                    Box(bar.fillMaxWidth(.35f))
+                }
+            }
+            Box(bar.fillMaxWidth())
+            Box(bar.fillMaxWidth(.9f))
+            Box(bar.fillMaxWidth(.65f))
+            Spacer(Modifier.height(8.dp))
+            Box(bar.fillMaxWidth(.45f))
+        }
+    }
+}
+
+@Composable
+private fun shimmerBrush(): Brush {
     val ext = LocalAiSocialMediaColors.current
     val transition = rememberInfiniteTransition(label = "photoShimmer")
     val shift by transition.animateFloat(
@@ -620,11 +705,17 @@ private fun ShimmerPhotoPlaceholder(queuePosition: Int? = null) {
         ),
         label = "shimmerOffset"
     )
-    val brush = Brush.linearGradient(
+    return Brush.linearGradient(
         colors = listOf(ext.shimmerBase, ext.shimmerHighlight, ext.shimmerBase),
         start = Offset(shift - 300f, 0f),
         end = Offset(shift, 300f)
     )
+}
+
+@Composable
+private fun ShimmerPhotoPlaceholder(queuePosition: Int? = null) {
+    val ext = LocalAiSocialMediaColors.current
+    val brush = shimmerBrush()
     Box(
         modifier = Modifier
             .fillMaxWidth()

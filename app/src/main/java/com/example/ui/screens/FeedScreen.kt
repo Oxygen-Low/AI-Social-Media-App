@@ -129,6 +129,8 @@ fun FeedScreen(
     onLikePost: (String) -> Unit,
     onRepost: (String) -> Unit,
     onRetryPostImage: (String) -> Unit,
+    regeneratingPosts: Set<String>,
+    onRegeneratePost: (String, Boolean) -> Unit,
     onDeletePost: (String) -> Unit,
     onPublishPost: (String, Uri?, String?, () -> Unit) -> Unit,
     onEnsurePostSuggestions: () -> Unit = {},
@@ -608,6 +610,8 @@ fun FeedScreen(
                                     },
                                     onLikeClick = { onLikePost(item.post.id) },
                                     onRepostClick = { onRepost(item.post.id) },
+                                    regenerating = item.post.id in regeneratingPosts,
+                                    onRegeneratePost = onRegeneratePost,
                                     onRetryImageClick = { onRetryPostImage(item.post.id) },
                                     onDeleteClick = if (item.post.isUserAuthor) {
                                         { onDeletePost(item.post.id) }
