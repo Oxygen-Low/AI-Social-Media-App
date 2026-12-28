@@ -12,6 +12,9 @@ enum class AppThemeOption(
     val isDark: Boolean
 ) {
     MIDNIGHT("Midnight", "Deep slate & sky blue", isDark = true),
+    OBSIDIAN("Obsidian", "True black & ice blue", isDark = true),
+    AMETHYST("Amethyst", "Deep plum & lavender", isDark = true),
+    EVERGREEN("Evergreen", "Forest green & mint", isDark = true),
     CLEAN_DAYLIGHT("Clean Daylight", "Cool sky blue & cobalt", isDark = false),
     WARM_CREAM("Warm Cream", "Toasted parchment & clay", isDark = false),
     SAGE_MIST("Sage Mist", "Botanical sage & pine", isDark = false),
@@ -78,6 +81,138 @@ val MidnightPalette = AiSocialMediaThemePalette(
         shimmerHighlight = Color(0xFF2A3952),
         swatchPrimary = Color(0xFF60A5FA),
         swatchCanvas = Color(0xFF0E131D)
+    )
+)
+
+val ObsidianPalette = AiSocialMediaThemePalette(
+    colorScheme = darkColorScheme(
+        primary = Color(0xFF97DEFF),
+        onPrimary = Color(0xFF003448),
+        primaryContainer = Color(0xFF123C50),
+        onPrimaryContainer = Color(0xFFD3F2FF),
+        secondary = Color(0xFFB8C7CF),
+        onSecondary = Color(0xFF19252B),
+        secondaryContainer = Color(0xFF29343A),
+        onSecondaryContainer = Color(0xFFE2EDF2),
+        tertiary = Color(0xFFA5E9ED),
+        onTertiary = Color(0xFF003438),
+        background = Color(0xFF000000),
+        onBackground = Color(0xFFF5F8FA),
+        surface = Color(0xFF101214),
+        onSurface = Color(0xFFF5F8FA),
+        surfaceVariant = Color(0xFF202428),
+        onSurfaceVariant = Color(0xFFBAC5CC),
+        surfaceContainerLowest = Color(0xFF000000),
+        surfaceContainerLow = Color(0xFF090A0B),
+        surfaceContainer = Color(0xFF101214),
+        surfaceContainerHigh = Color(0xFF1A1D20),
+        surfaceContainerHighest = Color(0xFF25292D),
+        outline = Color(0xFF485158),
+        outlineVariant = Color(0xFF292F34),
+        error = Color(0xFFF87171),
+        onError = Color(0xFF450A0A),
+        errorContainer = Color(0xFF521B24),
+        onErrorContainer = Color(0xFFFECACA)
+    ),
+    extended = AiSocialMediaExtendedColors(
+        cardBorder = Color(0xFF343B40),
+        subtleSurface = Color(0xFF171A1D),
+        likeActive = Color(0xFFFF8396),
+        repostActive = Color(0xFF55E3AE),
+        aiBadgeBg = Color(0xFF103141),
+        aiBadgeText = Color(0xFFAEE6FF),
+        shimmerBase = Color(0xFF191D20),
+        shimmerHighlight = Color(0xFF32383D),
+        swatchPrimary = Color(0xFF97DEFF),
+        swatchCanvas = Color(0xFF000000)
+    )
+)
+
+val AmethystPalette = AiSocialMediaThemePalette(
+    colorScheme = darkColorScheme(
+        primary = Color(0xFFD1ACFF),
+        onPrimary = Color(0xFF371060),
+        primaryContainer = Color(0xFF51316E),
+        onPrimaryContainer = Color(0xFFF3E4FF),
+        secondary = Color(0xFFD3BFD9),
+        onSecondary = Color(0xFF38273D),
+        secondaryContainer = Color(0xFF4A354F),
+        onSecondaryContainer = Color(0xFFF7E2FA),
+        tertiary = Color(0xFFF6ACD4),
+        onTertiary = Color(0xFF4B1936),
+        background = Color(0xFF170F20),
+        onBackground = Color(0xFFF8EEFF),
+        surface = Color(0xFF23192F),
+        onSurface = Color(0xFFF8EEFF),
+        surfaceVariant = Color(0xFF362842),
+        onSurfaceVariant = Color(0xFFCDBDD8),
+        surfaceContainerLowest = Color(0xFF100B17),
+        surfaceContainerLow = Color(0xFF1E1528),
+        surfaceContainer = Color(0xFF23192F),
+        surfaceContainerHigh = Color(0xFF30233C),
+        surfaceContainerHighest = Color(0xFF3D2E4B),
+        outline = Color(0xFF61506F),
+        outlineVariant = Color(0xFF3A2B47),
+        error = Color(0xFFF87171),
+        onError = Color(0xFF450A0A),
+        errorContainer = Color(0xFF521B24),
+        onErrorContainer = Color(0xFFFECACA)
+    ),
+    extended = AiSocialMediaExtendedColors(
+        cardBorder = Color(0xFF493758),
+        subtleSurface = Color(0xFF2B2036),
+        likeActive = Color(0xFFFF829F),
+        repostActive = Color(0xFF65DEBE),
+        aiBadgeBg = Color(0xFF44265E),
+        aiBadgeText = Color(0xFFE1C1FF),
+        shimmerBase = Color(0xFF2C2037),
+        shimmerHighlight = Color(0xFF4B395C),
+        swatchPrimary = Color(0xFFD1ACFF),
+        swatchCanvas = Color(0xFF170F20)
+    )
+)
+
+val EvergreenPalette = AiSocialMediaThemePalette(
+    colorScheme = darkColorScheme(
+        primary = Color(0xFF74E5B5),
+        onPrimary = Color(0xFF003826),
+        primaryContainer = Color(0xFF10503B),
+        onPrimaryContainer = Color(0xFFB6FFDA),
+        secondary = Color(0xFFB0CEC0),
+        onSecondary = Color(0xFF17352A),
+        secondaryContainer = Color(0xFF28493B),
+        onSecondaryContainer = Color(0xFFD1F1E2),
+        tertiary = Color(0xFFEAD18C),
+        onTertiary = Color(0xFF3D2F05),
+        background = Color(0xFF091711),
+        onBackground = Color(0xFFEAF9EF),
+        surface = Color(0xFF11251C),
+        onSurface = Color(0xFFEAF9EF),
+        surfaceVariant = Color(0xFF223B30),
+        onSurfaceVariant = Color(0xFFB2CDBF),
+        surfaceContainerLowest = Color(0xFF06100B),
+        surfaceContainerLow = Color(0xFF0D1E16),
+        surfaceContainer = Color(0xFF11251C),
+        surfaceContainerHigh = Color(0xFF193126),
+        surfaceContainerHighest = Color(0xFF243F33),
+        outline = Color(0xFF426555),
+        outlineVariant = Color(0xFF234135),
+        error = Color(0xFFF87171),
+        onError = Color(0xFF450A0A),
+        errorContainer = Color(0xFF521B24),
+        onErrorContainer = Color(0xFFFECACA)
+    ),
+    extended = AiSocialMediaExtendedColors(
+        cardBorder = Color(0xFF305141),
+        subtleSurface = Color(0xFF162C22),
+        likeActive = Color(0xFFFF868B),
+        repostActive = Color(0xFF96EBA7),
+        aiBadgeBg = Color(0xFF154632),
+        aiBadgeText = Color(0xFF99F5CE),
+        shimmerBase = Color(0xFF182F25),
+        shimmerHighlight = Color(0xFF305443),
+        swatchPrimary = Color(0xFF74E5B5),
+        swatchCanvas = Color(0xFF091711)
     )
 )
 
@@ -259,6 +394,9 @@ val SoftDuskPalette = AiSocialMediaThemePalette(
 
 fun paletteFor(option: AppThemeOption): AiSocialMediaThemePalette = when (option) {
     AppThemeOption.MIDNIGHT -> MidnightPalette
+    AppThemeOption.OBSIDIAN -> ObsidianPalette
+    AppThemeOption.AMETHYST -> AmethystPalette
+    AppThemeOption.EVERGREEN -> EvergreenPalette
     AppThemeOption.CLEAN_DAYLIGHT -> CleanDaylightPalette
     AppThemeOption.WARM_CREAM -> WarmCreamPalette
     AppThemeOption.SAGE_MIST -> SageMistPalette

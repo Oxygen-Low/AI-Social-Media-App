@@ -22,6 +22,17 @@ import org.robolectric.annotation.Config
 class PreferencesRestoreTest {
 
     @Test
+    fun darkThemesRoundTripThroughPreferences() = runBlocking {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val prefs = PreferencesRepository(context)
+        for (theme in AppThemeOption.entries.filter { it.isDark }) {
+            prefs.setTheme(theme)
+            val restored = withTimeout(5_000) { PreferencesRepository(context).activeTheme.first() }
+            assertEquals(theme, restored)
+        }
+    }
+
+    @Test
     fun restoreAllDropsUnknownKeysAndTypeMismatches() = runBlocking {
         val context: Context = ApplicationProvider.getApplicationContext()
         val prefs = PreferencesRepository(context)

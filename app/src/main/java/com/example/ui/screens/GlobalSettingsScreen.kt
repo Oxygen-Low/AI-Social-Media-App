@@ -7,9 +7,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -184,31 +186,17 @@ fun GlobalSettingsScreen(
                             Spacer(modifier = Modifier.height(14.dp))
 
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                val darkThemes = AppThemeOption.entries.filter { it.isDark }
-                                val lightThemes = AppThemeOption.entries.filter { !it.isDark }
-
-                                darkThemes.forEach { option ->
-                                    ThemeOptionTile(
-                                        option = option,
-                                        selected = option == settings.activeTheme,
-                                        badgeText = "DARK · DEFAULT",
-                                        onClick = { onSelectTheme(option) },
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                }
-
-                                lightThemes.chunked(2).forEach { pair ->
+                                AppThemeOption.entries.sortedByDescending { it.isDark }.chunked(2).forEach { pair ->
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         pair.forEach { option ->
                                             ThemeOptionTile(
                                                 option = option,
                                                 selected = option == settings.activeTheme,
-                                                badgeText = null,
                                                 onClick = { onSelectTheme(option) },
-                                                modifier = Modifier.weight(1f)
+                                                modifier = Modifier.weight(1f).fillMaxHeight()
                                             )
                                         }
                                         if (pair.size == 1) {
@@ -796,7 +784,6 @@ private fun SettingsSwitchRow(
 private fun ThemeOptionTile(
     option: AppThemeOption,
     selected: Boolean,
-    badgeText: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -816,63 +803,58 @@ private fun ThemeOptionTile(
             color = if (selected) MaterialTheme.colorScheme.primary else ext.cardBorder
         )
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(palette.extended.swatchCanvas)
-                    .border(1.5.dp, palette.extended.cardBorder, CircleShape),
-                contentAlignment = Alignment.Center
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
-                        .size(16.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
-                        .background(palette.extended.swatchPrimary)
-                )
-            }
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        .background(palette.extended.swatchCanvas)
+                        .border(1.5.dp, palette.extended.cardBorder, CircleShape),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = option.displayName,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(palette.extended.swatchPrimary)
                     )
-                    if (!badgeText.isNullOrBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = ext.aiBadgeBg
-                        ) {
-                            Text(
-                                text = badgeText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ext.aiBadgeText,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
                 }
-                Text(
-                    text = option.tagline,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Spacer(modifier = Modifier.weight(1f))
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Selected theme",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
-            if (selected) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = "Selected theme",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp)
-                )
+            Text(
+                text = option.displayName,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = option.tagline,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (option == AppThemeOption.MIDNIGHT) {
+                Surface(shape = RoundedCornerShape(999.dp), color = ext.aiBadgeBg) {
+                    Text(
+                        text = "DEFAULT",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.aiBadgeText,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
             }
         }
     }
