@@ -1715,10 +1715,48 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    fun regenerateHistoryEventResponses(entryId: String) {
-        if (_regeneratingHistoryId.value != null) return
-        _regeneratingHistoryId.value = entryId
+    private val _rewinding = MutableStateFlow(false)
+    val rewinding = _rewinding.asStateFlow()
+
+    fun rewindToHistoryEntry(entryId: String) {
+        if (_rewinding.value || _regeneratingHistoryId.value != null) return
+        val epoch = repository.currentWorkspaceEpoch()
+        _rewinding.value = true
+        _historyError.value = null
         viewModelScope.launch {
+            try {
+                val pending = synchronized(generationJobs) { generationJobs.toList() }
+                cancelAllGenerations()
+                postSuggestionsJob?.cancel()
+                pending.forEach { it.join() }
+                postSuggestionsJob?.join()
+                _postSuggestionsState.value = PostSuggestionsUiState()
+                repository.rewindToHistoryEntry(entryId, epoch)
+                resetFeedWindow()
+                _unreadDmCharacterIds.value = emptySet()
+                _proactiveDmError.value = null
+                clearPortraitGenState()
+                dismissTopImpactBanner()
+                showImpactBanner(
+                    entryId = entryId, badgeLabel = "Timeline rewound",
+                    previewText = "Restored the selected event. A backup is available in Settings.",
+                    isEvent = true
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Rewind failed", e)
+                _historyError.value = "Couldn't rewind. " + (e.localizedMessage ?: "Please try again.")
+            } finally {
+                _rewinding.value = false
+            }
+        }
+    }
+
+    fun regenerateHistoryEventResponses(entryId: String) {
+        if (_rewinding.value || _regeneratingHistoryId.value != null) return
+        _regeneratingHistoryId.value = entryId
+        launchGeneration {
             try {
                 val resolved = repository.regenerateEventResponsesForHistoryEntry(entryId)
                 if (resolved != null) {

@@ -196,6 +196,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
     val pendingBackupRestore by viewModel.pendingBackupRestore.collectAsStateWithLifecycle()
     val internalBackups by viewModel.internalBackups.collectAsStateWithLifecycle()
     val isResettingTimeline by viewModel.isResettingTimeline.collectAsStateWithLifecycle()
+    val rewinding by viewModel.rewinding.collectAsStateWithLifecycle()
     val historyError by viewModel.historyError.collectAsStateWithLifecycle()
     val characterDetailError by viewModel.characterDetailError.collectAsStateWithLifecycle()
     val savingCharacter by viewModel.savingCharacter.collectAsStateWithLifecycle()
@@ -484,6 +485,8 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             existingPostIds = existingPostIds,
                             highlightedEntryId = highlightId,
                             regeneratingHistoryId = regeneratingHistoryId,
+                            rewinding = rewinding,
+                            onRewind = viewModel::rewindToHistoryEntry,
                             currentDay = currentDay,
                             errorMessage = historyError,
                             onDismissError = { viewModel.clearHistoryError() },

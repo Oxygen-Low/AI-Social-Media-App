@@ -167,6 +167,8 @@ class DatabaseMigrationTest {
                 assertEquals(1, dao.getAllMessagesOnce().single().dayIndex)
                 val history = dao.getAllHistoryEntriesOnce().single()
                 assertEquals("Pier Art Walk", history.title)
+                assertTrue(history.relationshipsJson == null && history.checkpoint == null)
+                assertTrue(post.checkpoint == null)
                 assertEquals(1, history.dayIndex)
                 assertEquals(42, dao.getAllCharactersOnce().single().relationshipScore)
                 assertEquals(1, dao.getCurrentDayOnce())
@@ -242,7 +244,7 @@ class DatabaseMigrationTest {
         val snapshot = DatabaseSnapshots.snapshotBeforeMigration(context)
         assertNotNull(snapshot)
         assertTrue(snapshot!!.exists())
-        assertTrue(snapshot.name.contains("v7-to-v10"))
+        assertTrue(snapshot.name.contains("v7-to-v$CURRENT_DB_VERSION"))
         val snapshotVersion = SQLiteDatabase.openDatabase(
             snapshot.absolutePath, null, SQLiteDatabase.OPEN_READONLY
         ).use { it.version }

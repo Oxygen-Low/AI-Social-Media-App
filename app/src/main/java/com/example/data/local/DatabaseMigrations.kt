@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  * 3. exportSchema=true writes app/schemas/.../<new>.json at build time —
  *    commit it, and cover the hop in DatabaseMigrationTest.
  */
-const val CURRENT_DB_VERSION = 10
+const val CURRENT_DB_VERSION = 11
 
 /** v9 CREATE TABLE statements, exactly as Room generates them (must match
  *  AiSocialMediaDatabase_Impl or Room rejects the migrated schema). Only
@@ -151,7 +151,7 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
  * AiSocialMediaRepository.backfillLegacyDayIndices). All other tables are
  * identical between v9 and v10.
  */
-val MIGRATION_9_10 = object : Migration(9, CURRENT_DB_VERSION) {
+val MIGRATION_9_10 = object : Migration(9, 10) {
     override fun migrate(db: SupportSQLiteDatabase) {
         fun recreateWithDayOne(
             table: String,
@@ -297,7 +297,7 @@ private val TABLE_SPECS_V10: List<TableSpec> = run {
  * even though the old schema is not known precisely.
  */
 fun dataPreservingMigration(fromVersion: Int): Migration =
-    object : Migration(fromVersion, CURRENT_DB_VERSION) {
+    object : Migration(fromVersion, 10) {
         override fun migrate(db: SupportSQLiteDatabase) {
             for (spec in TABLE_SPECS_V10) {
                 salvageTable(db, spec)
@@ -344,7 +344,16 @@ internal fun SupportSQLiteDatabase.tableColumns(tableName: String): Set<String> 
     return columns
 }
 
+val MIGRATION_10_11 = object : Migration(10, 11) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        for (table in listOf("social_posts", "post_comments", "direct_messages", "history_entries")) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN checkpoint INTEGER")
+        }
+        db.execSQL("ALTER TABLE history_entries ADD COLUMN relationshipsJson TEXT")
+    }
+}
+
 /** Every supported upgrade path. Registered with Room in one place so no
  *  version hop can silently fall back to destructive migration. */
-val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10) +
+val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11) +
     (1 until 7).map { dataPreservingMigration(it) }.toTypedArray()

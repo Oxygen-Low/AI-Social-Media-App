@@ -62,7 +62,8 @@ data class SocialPostEntity(
     val trendingTag: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     /** Simulation day this post belongs to (1-based, per save slot). */
-    val dayIndex: Int = 1
+    val dayIndex: Int = 1,
+    val checkpoint: Long? = null
 )
 
 @Entity(tableName = "post_comments")
@@ -76,7 +77,8 @@ data class PostCommentEntity(
     val authorAvatarPath: String? = null,
     val textContent: String,
     val createdAt: Long = System.currentTimeMillis(),
-    val dayIndex: Int = 1
+    val dayIndex: Int = 1,
+    val checkpoint: Long? = null
 )
 
 @Entity(tableName = "direct_messages")
@@ -86,7 +88,8 @@ data class DirectMessageEntity(
     val isFromUser: Boolean,
     val textContent: String,
     val createdAt: Long = System.currentTimeMillis(),
-    val dayIndex: Int = 1
+    val dayIndex: Int = 1,
+    val checkpoint: Long? = null
 )
 
 @Entity(tableName = "save_slots")
@@ -128,5 +131,7 @@ data class HistoryEntryEntity(
     val linkedPostId: String? = null,
     val trendingTag: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val dayIndex: Int = 1
+    val dayIndex: Int = 1,
+    val checkpoint: Long? = null,
+    val relationshipsJson: String? = null
 )

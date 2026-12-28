@@ -33,6 +33,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -86,6 +87,8 @@ fun HistoryScreen(
     onBack: () -> Unit,
     onOpenPost: (String) -> Unit,
     onRegenerateEventResponses: (String) -> Unit,
+    rewinding: Boolean,
+    onRewind: (String) -> Unit,
     modifier: Modifier = Modifier,
     errorMessage: String? = null,
     onDismissError: () -> Unit = {}
@@ -93,6 +96,38 @@ fun HistoryScreen(
     val ext = LocalAiSocialMediaColors.current
     var filter by rememberSaveable { mutableStateOf(HistoryFilter.ALL) }
     val listState = rememberLazyListState()
+    var targetId by rememberSaveable { mutableStateOf<String?>(null) }
+    val target = entries.firstOrNull { it.entity.id == targetId }?.entity
+    if (rewinding) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Rewinding timeline…") },
+            text = { CircularProgressIndicator() },
+            confirmButton = {}
+        )
+    } else if (target != null) {
+        AlertDialog(
+            onDismissRequest = { targetId = null },
+            title = { Text("Rewind to day ${target.dayIndex}?") },
+            text = {
+                Text(buildString {
+                    append("Keep “${target.title}” and its outcome. Remove all later events, posts, comments, replies and messages, and undo later relationship changes.")
+                    if (target.relationshipsJson == null) {
+                        append("\n\nThis older event uses timestamps and recorded impacts. Some activity and relationships may not be restored exactly.")
+                    }
+                    append("\n\nA backup will be saved first. You can restore it from Settings.")
+                })
+            },
+            dismissButton = { TextButton(onClick = { targetId = null }) { Text("Cancel") } },
+            confirmButton = {
+                TextButton(
+                    onClick = { targetId = null; onRewind(target.id) },
+                    enabled = regeneratingHistoryId == null,
+                    modifier = Modifier.testTag("history_confirm_rewind")
+                ) { Text("Rewind", color = MaterialTheme.colorScheme.error) }
+            }
+        )
+    }
 
     val eventCount = remember(entries) {
         entries.count { it.entity.entryType == HistoryEntryType.EVENT.name }
@@ -525,6 +560,11 @@ fun HistoryScreen(
 
                                     // Footer Actions
                                     if (isEvent) {
+                                        OutlinedButton(
+                                            onClick = { targetId = entity.id },
+                                            enabled = !rewinding && regeneratingHistoryId == null,
+                                            modifier = Modifier.fillMaxWidth().testTag("history_rewind_${entity.id}")
+                                        ) { Text("Rewind to Here") }
                                         val isRegen = regeneratingHistoryId == entity.id
                                         OutlinedButton(
                                             onClick = { onRegenerateEventResponses(entity.id) },

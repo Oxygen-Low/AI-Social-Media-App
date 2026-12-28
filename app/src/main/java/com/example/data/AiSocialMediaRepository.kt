@@ -38,6 +38,7 @@ import com.example.data.local.SocialPostEntity
 import com.example.data.local.StoredPostSuggestions
 import com.example.data.local.UserProfileEntity
 import com.example.data.local.WorkspaceSnapshot
+import com.example.data.local.regeneratedRelationships
 import com.example.ui.theme.AppThemeOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -184,9 +185,10 @@ class AiSocialMediaRepository(
             lastAssignedDay = next
             next to (next - 1)
         }
+        val epoch = currentWorkspaceEpoch()
         backgroundScope.launch {
             try {
-                endOfDay(endedDay, endedSlotId)
+                endOfDay(endedDay, endedSlotId, epoch)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -212,7 +214,8 @@ class AiSocialMediaRepository(
      */
     private suspend fun endOfDay(
         endedDay: Int,
-        expectedActiveSlotId: String?
+        expectedActiveSlotId: String?,
+        epoch: Long
     ): ProactiveDmOutcome? {
         if (endedDay < 1) return null
         if (!preferences.globalSettings.first().proactiveDmsEnabled) return null
@@ -226,7 +229,8 @@ class AiSocialMediaRepository(
             triggerContext = buildDayEndContext(endedDay),
             force = true,
             dayIndex = endedDay,
-            expectedActiveSlotId = expectedActiveSlotId
+            expectedActiveSlotId = expectedActiveSlotId,
+            startedEpoch = epoch
         )
         if (outcome != null) _proactiveDmEvents.tryEmit(outcome)
         return outcome
@@ -726,6 +730,37 @@ class AiSocialMediaRepository(
     suspend fun toggleRepost(postId: String) {
         dao.toggleRepostPost(postId)
         autosaveCurrentToActiveSlot()
+    }
+
+    suspend fun rewindToHistoryEntry(entryId: String, expectedEpoch: Long = currentWorkspaceEpoch()) {
+        slotSaveMutex.withLock {
+            check(epochUnchanged(expectedEpoch) &&
+                dao.getHistoryEntryOnce(entryId)?.entryType == HistoryEntryType.EVENT.name
+            ) { "This event is no longer available." }
+            val slot = preferences.activeSlotId.first()?.takeIf { it.isNotBlank() }
+            val theme = preferences.activeTheme.first().name
+            backupManager.createInternalBackup("pre-rewind")
+            val images = dao.rewind(entryId, slot, theme)
+            bumpWorkspaceEpoch()
+            invalidateDayCache()
+            // Cleanup is best effort. A file error must not report the committed rewind as failed.
+            runCatching { preferences.clearPostSuggestions() }
+                .onFailure { Log.w(TAG, "Could not clear suggestions after rewind", it) }
+            if (images.isNotEmpty()) runCatching {
+                withContext(Dispatchers.IO) {
+                    val slots = dao.getAllSaveSlotsOnce().map { it.snapshotJson }
+                    val retained = buildSet {
+                        addAll(mediaPathsInSnapshots(slots))
+                        dao.getUserProfileOnce()?.avatarPath?.let { add(it) }
+                        dao.getAllCharactersOnce().mapNotNullTo(this) { it.avatarPath }
+                        dao.getAllPostsOnce().mapNotNullTo(this) { it.imagePath }
+                        dao.getAllCommentsOnce().mapNotNullTo(this) { it.authorAvatarPath }
+                    }
+                    images.filter { it !in retained && slots.none { json -> snapshotJsonReferencesPath(json, it) } }
+                        .forEach { mediaStore.deleteFile(it) }
+                }
+            }.onFailure { Log.w(TAG, "Could not clean up rewind media", it) }
+        }
     }
 
     suspend fun deletePost(postId: String) {
@@ -2146,6 +2181,9 @@ class AiSocialMediaRepository(
         )
 
         val entry = HistoryEntryEntity(
+            relationshipsJson = existing?.regeneratedRelationships(
+                resolution.relationshipImpacts.filter { poolMap[it.characterId]?.isUserCreated == true }
+            ),
             id = existing?.id ?: "hist_evt_${UUID.randomUUID().toString()}",
             entryType = HistoryEntryType.EVENT.name,
             title = eventDraft.title,
@@ -2166,13 +2204,13 @@ class AiSocialMediaRepository(
         // One transaction: a crash can never leave reverted scores in the DB
         // without the history entry that records them (which would make the
         // next regeneration revert the same deltas twice).
-        dao.applyEventResolution(reverted, impactedCharacters, entry)
+        val savedEntry = dao.applyEventResolution(reverted, impactedCharacters, entry)
 
         val popupText = resolution.shortPopupSummary.ifBlank { resolution.resultDescription }.take(300)
         // Covers fresh resolutions and response regenerations alike
         // (relationship-score reverts/re-applies included).
         autosaveCurrentToActiveSlot()
-        return ResolvedEventOutcome(entry = entry, shortPopupSummary = popupText)
+        return ResolvedEventOutcome(entry = savedEntry, shortPopupSummary = popupText)
     }
 
     suspend fun regenerateEventResponsesForHistoryEntry(entryId: String): ResolvedEventOutcome? {
@@ -2409,11 +2447,12 @@ class AiSocialMediaRepository(
         triggerContext: String,
         force: Boolean = false,
         dayIndex: Int? = null,
-        expectedActiveSlotId: String? = null
+        expectedActiveSlotId: String? = null,
+        startedEpoch: Long = currentWorkspaceEpoch()
     ): ProactiveDmOutcome? {
         val settings = preferences.globalSettings.first()
         if (!force && !settings.proactiveDmsEnabled) return null
-        val startedEpoch = currentWorkspaceEpoch()
+        if (!epochUnchanged(startedEpoch)) return null
         if (expectedActiveSlotId != null &&
             preferences.activeSlotId.first() != expectedActiveSlotId
         ) {
@@ -2456,10 +2495,14 @@ class AiSocialMediaRepository(
             createdAt = System.currentTimeMillis(),
             dayIndex = dayIndex ?: currentDayForStamping()
         )
-        dao.upsertMessage(msg)
+        slotSaveMutex.withLock {
+            if (!epochUnchanged(startedEpoch)) return null
+            dao.upsertMessage(msg)
+        }
         // Proactive DMs arrive in the background (often while the user is
         // elsewhere); save them now so switching slots can't lose them.
         autosaveCurrentToActiveSlot()
+        if (!epochUnchanged(startedEpoch)) return null
         return ProactiveDmOutcome(character = sender, message = msg)
     }
 

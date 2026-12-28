@@ -204,6 +204,98 @@ class ResetCurrentTimelineTest {
     }
 
     @Test
+    fun rewindUsesCommitOrderAndRestoresRelationshipsAndActiveSlot() = runBlocking {
+        seedWorld()
+        val other = dao.getSaveSlotOnce("slot_2")
+        val event = dao.getHistoryEntryOnce("hist_evt")!!.copy(id = "target", dayIndex = 2)
+        val afterEvent = customChar.copy(relationshipScore = 100, relationshipTitle = "Ally")
+        val target = dao.applyEventResolution(emptyList(), listOf(afterEvent), event)
+        val comment = dao.getAllCommentsOnce().single()
+        dao.upsertComment(comment.copy(id = "reply", checkpoint = null, createdAt = 1801L, dayIndex = 2))
+        // The day-end DM arrives late, even though it belongs to the previous day.
+        dao.upsertMessage(dao.getAllMessagesOnce().first().copy(id = "late", checkpoint = null, createdAt = 1700L))
+        dao.upsertPost(dao.getPostOnce("post_user")!!.copy(id = "pulse", checkpoint = null, dayIndex = 2))
+        dao.applyEventResolution(emptyList(), listOf(customChar), event.copy(id = "next", dayIndex = 3))
+        dao.upsertMessage(dao.getAllMessagesOnce().first().copy(id = "latest", checkpoint = null))
+        repository.rewindToHistoryEntry(target.id)
+
+        assertEquals(2, dao.getCurrentDayOnce())
+        assertEquals(setOf("post_user", "post_shared"), dao.getAllPostsOnce().map { it.id }.toSet())
+        assertEquals(listOf(comment), dao.getAllCommentsOnce())
+        assertEquals(setOf("dm_1", "dm_2"), dao.getAllMessagesOnce().map { it.id }.toSet())
+        assertEquals(setOf("hist_evt", "hist_post", "target"), dao.getAllHistoryEntriesOnce().map { it.id }.toSet())
+        assertEquals(afterEvent, dao.getAllCharactersOnce().single { it.id == customChar.id })
+        assertEquals(other, dao.getSaveSlotOnce("slot_2"))
+        assertTrue(repository.listInternalBackups().any { it.reason == "pre-rewind" })
+        val saved = SlotSnapshotCodec.decode(dao.getSaveSlotOnce("slot_1")!!.snapshotJson)
+        assertEquals(target, saved.historyEntries.single { it.id == target.id })
+        assertEquals(listOf(comment), saved.comments)
+        dao.replaceWorkspace(saved)
+        dao.upsertCharacters(listOf(customChar))
+        repository.rewindToHistoryEntry(target.id)
+        assertEquals(afterEvent, dao.getAllCharactersOnce().single { it.id == customChar.id })
+    }
+
+    @Test
+    fun legacyRewindRemovesLaterPostsAndReversesRecordedImpacts() = runBlocking {
+        seedWorld()
+        val post = dao.getHistoryEntryOnce("hist_post")!!
+        val impact = AccountThought(customChar.id, "Casey", "casey", "Positive", "Nice", 5, "Friend")
+        dao.upsertHistoryEntry(post.copy(accountThoughtsJson = HistoryJsonCodec.encodeThoughts(listOf(impact))))
+        repository.rewindToHistoryEntry("hist_evt")
+        assertEquals("post_user", dao.getAllPostsOnce().single().id)
+        assertEquals(37, dao.getAllCharactersOnce().single { it.id == customChar.id }.relationshipScore)
+        assertTrue(sharedPostImage.exists())
+        assertEquals("hist_evt", dao.getAllHistoryEntriesOnce().single().id)
+    }
+
+    @Test
+    fun regeneratedEventKeepsItsCutoffAndUsesOriginalScoreAndTitle() = runBlocking {
+        seedWorld()
+        val first = dao.applyEventResolution(emptyList(), listOf(customChar.copy(
+            relationshipScore = 100, relationshipTitle = "Ally"
+        )), dao.getHistoryEntryOnce("hist_evt")!!.copy(id = "first"))
+        dao.upsertMessage(DirectMessageEntity("later", customChar.id, true, "later"))
+        val impacts = listOf(com.example.ai.RelationshipImpact(customChar.id, -10, "", "Sad", "Oh"))
+        val revised = first.copy(relationshipsJson = first.regeneratedRelationships(impacts))
+        dao.applyEventResolution(emptyList(), emptyList(), revised)
+        repository.rewindToHistoryEntry(first.id)
+        val restored = dao.getCharacterOnce(customChar.id)!!
+        assertEquals(32, restored.relationshipScore)
+        assertEquals(customChar.relationshipTitle, restored.relationshipTitle)
+        assertEquals(2, dao.getAllMessagesOnce().size)
+    }
+
+    @Test
+    fun backupFailureLeavesLiveRowsAndSlotsUnchanged() = runBlocking {
+        seedWorld()
+        val before = dao.captureBackupRows("test")
+        val brokenContext = object : android.content.ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            // A regular file cannot hold the backup directory.
+            override fun getFilesDir(): File = customAvatar
+        }
+        val blocked = AiSocialMediaRepository(
+            dao = dao, mediaStore = mediaStore, preferences = prefs,
+            aiService = SocialAiService(beaverApiKeyProvider = { "" }, hordeApiKeyProvider = { "" }),
+            backupManager = BackupManager(brokenContext, dao, mediaStore, prefs)
+        )
+        val error = runCatching { blocked.rewindToHistoryEntry("hist_evt") }.exceptionOrNull()
+        assertTrue(error is java.io.IOException)
+        assertEquals(before, dao.captureBackupRows("test"))
+    }
+
+    @Test
+    fun invalidRewindCannotChangeTheWorkspace() = runBlocking {
+        seedWorld()
+        val before = dao.captureBackupRows("test")
+        for (id in listOf("missing", "hist_post")) {
+            assertTrue(runCatching { repository.rewindToHistoryEntry(id) }.isFailure)
+            assertEquals(before, dao.captureBackupRows("test"))
+        }
+    }
+
+    @Test
     fun resetKeepsUserAndCustomCharactersClearsEverythingElse() {
         runBlocking {
             seedWorld()

@@ -88,6 +88,7 @@ object SlotSnapshotCodec {
                     put("trendingTag", p.trendingTag ?: JSONObject.NULL)
                     put("createdAt", p.createdAt)
                     put("dayIndex", p.dayIndex)
+                    put("checkpoint", p.checkpoint)
                 }
             )
         }
@@ -107,6 +108,7 @@ object SlotSnapshotCodec {
                     put("textContent", cm.textContent)
                     put("createdAt", cm.createdAt)
                     put("dayIndex", cm.dayIndex)
+                    put("checkpoint", cm.checkpoint)
                 }
             )
         }
@@ -122,6 +124,7 @@ object SlotSnapshotCodec {
                     put("textContent", m.textContent)
                     put("createdAt", m.createdAt)
                     put("dayIndex", m.dayIndex)
+                    put("checkpoint", m.checkpoint)
                 }
             )
         }
@@ -145,6 +148,8 @@ object SlotSnapshotCodec {
                     put("trendingTag", h.trendingTag ?: JSONObject.NULL)
                     put("createdAt", h.createdAt)
                     put("dayIndex", h.dayIndex)
+                    put("checkpoint", h.checkpoint)
+                    put("relationshipsJson", h.relationshipsJson)
                 }
             )
         }
@@ -225,7 +230,8 @@ object SlotSnapshotCodec {
                     createdAt = p.optLong("createdAt", System.currentTimeMillis()),
                     // Pre-v10 snapshots/backups have no dayIndex; the
                     // repository backfills real days from createdAt on load.
-                    dayIndex = p.optInt("dayIndex", 1).coerceAtLeast(1)
+                    dayIndex = p.optInt("dayIndex", 1).coerceAtLeast(1),
+                    checkpoint = p.optLong("checkpoint").takeIf { it > 0 }
                 )
             )
         }
@@ -245,7 +251,8 @@ object SlotSnapshotCodec {
                     authorAvatarPath = cm.optNullableString("authorAvatarPath"),
                     textContent = cm.optString("textContent", ""),
                     createdAt = cm.optLong("createdAt", System.currentTimeMillis()),
-                    dayIndex = cm.optInt("dayIndex", 1).coerceAtLeast(1)
+                    dayIndex = cm.optInt("dayIndex", 1).coerceAtLeast(1),
+                    checkpoint = cm.optLong("checkpoint").takeIf { it > 0 }
                 )
             )
         }
@@ -261,7 +268,8 @@ object SlotSnapshotCodec {
                     isFromUser = m.optBoolean("isFromUser", true),
                     textContent = m.optString("textContent", ""),
                     createdAt = m.optLong("createdAt", System.currentTimeMillis()),
-                    dayIndex = m.optInt("dayIndex", 1).coerceAtLeast(1)
+                    dayIndex = m.optInt("dayIndex", 1).coerceAtLeast(1),
+                    checkpoint = m.optLong("checkpoint").takeIf { it > 0 }
                 )
             )
         }
@@ -285,7 +293,9 @@ object SlotSnapshotCodec {
                     linkedPostId = h.optNullableString("linkedPostId"),
                     trendingTag = h.optNullableString("trendingTag"),
                     createdAt = h.optLong("createdAt", System.currentTimeMillis()),
-                    dayIndex = h.optInt("dayIndex", 1).coerceAtLeast(1)
+                    dayIndex = h.optInt("dayIndex", 1).coerceAtLeast(1),
+                    checkpoint = h.optLong("checkpoint").takeIf { it > 0 },
+                    relationshipsJson = if (h.isNull("relationshipsJson")) null else h.getString("relationshipsJson")
                 )
             )
         }
