@@ -57,7 +57,7 @@ private const val TAG = "AiSocialMediaViewModel"
 
 sealed interface AiTaskState {
     data object Idle : AiTaskState
-    data class Loading(val label: String) : AiTaskState
+    data class Loading(val label: String, val regeneratingCommentId: String? = null) : AiTaskState
     data class Error(val message: String) : AiTaskState
 }
 
@@ -1888,6 +1888,34 @@ class AiSocialMediaViewModel(application: Application) : AndroidViewModel(applic
     // Proactive DMs no longer fire mid-day: the repository rolls for one
     // only when a day ends (a Pulse, post, or event opens the next day),
     // and delivers it via proactiveDmEvents (handled in init).
+
+    fun regenerateComment(postId: String, commentId: String) {
+        if (postId in regeneratingPosts.value || _rewinding.value ||
+            _threadTaskState.value is AiTaskState.Loading) return
+        if (generationProgress.value?.isTextPhase == true) {
+            android.widget.Toast.makeText(getApplication<Application>(),
+                "Wait for the current replies to finish.", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val epoch = repository.currentWorkspaceEpoch()
+        val loading = AiTaskState.Loading("Regenerating comment", commentId)
+        _threadTaskState.value = loading
+        launchGeneration {
+            try {
+                repository.regenerateComment(postId, commentId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Comment regeneration failed for $commentId", e)
+                if (repository.currentWorkspaceEpoch() == epoch) {
+                    android.widget.Toast.makeText(getApplication<Application>(),
+                        "Couldn’t regenerate comment. Try again.", android.widget.Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                if (_threadTaskState.value === loading) _threadTaskState.value = AiTaskState.Idle
+            }
+        }
+    }
 
     fun sendCommentReply(postId: String, replyText: String) {
         if (postId in regeneratingPosts.value || replyText.isBlank() || _threadTaskState.value is AiTaskState.Loading) return

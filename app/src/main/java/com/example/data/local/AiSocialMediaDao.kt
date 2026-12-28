@@ -190,6 +190,18 @@ interface AiSocialMediaDao {
     @Query("SELECT * FROM post_comments WHERE postId = :postId ORDER BY createdAt ASC")
     suspend fun getCommentsForPostOnce(postId: String): List<PostCommentEntity>
 
+    @Query("""
+        UPDATE post_comments SET textContent = :replacement
+        WHERE id = :commentId AND postId = :postId AND isUserAuthor = 0
+          AND authorId = :authorId AND textContent = :originalText
+          AND EXISTS (SELECT 1 FROM social_posts WHERE id = :postId
+                      AND authorId = :postAuthorId AND textContent = :postText)
+    """)
+    suspend fun replaceAiComment(
+        postId: String, postAuthorId: String, postText: String,
+        commentId: String, authorId: String, originalText: String, replacement: String
+    ): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertComment(comment: PostCommentEntity)
 

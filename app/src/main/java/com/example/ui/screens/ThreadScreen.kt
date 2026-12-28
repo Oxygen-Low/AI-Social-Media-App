@@ -25,9 +25,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,11 +67,42 @@ import com.example.ui.components.MentionHighlightText
 import com.example.ui.components.MentionSuggestionsCard
 import com.example.ui.components.AiSocialMediaAvatar
 import com.example.ui.components.SocialPostCard
+import com.example.ui.components.PostSkeleton
 import com.example.ui.components.buildReplyMentionValue
 import com.example.ui.components.extractActiveMentionQuery
 import com.example.ui.components.insertMentionIntoValue
 import com.example.ui.components.relativeTimeLabel
 import com.example.ui.theme.LocalAiSocialMediaColors
+
+@Composable
+private fun CommentOptionsMenu(
+    comment: PostCommentEntity,
+    enabled: Boolean,
+    onRegenerate: (String, String) -> Unit
+) {
+    var expanded by rememberSaveable(comment.id) { mutableStateOf(false) }
+    Box {
+        IconButton(
+            onClick = { expanded = true },
+            enabled = enabled,
+            modifier = Modifier.testTag("comment_options_${comment.id}")
+        ) {
+            Icon(Icons.Filled.MoreVert, contentDescription = "Comment options",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text("Regenerate comment") },
+                leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null) },
+                enabled = enabled,
+                onClick = {
+                    expanded = false
+                    onRegenerate(comment.postId, comment.id)
+                }
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,6 +119,7 @@ fun ThreadScreen(
     onRetryImage: (String) -> Unit,
     regeneratingPosts: Set<String>,
     onRegeneratePost: (String, Boolean) -> Unit,
+    onRegenerateComment: (String, String) -> Unit,
     onSendReply: (String) -> Unit,
     onDismissError: () -> Unit,
     imageQueuePositions: Map<String, Int> = emptyMap(),
@@ -101,7 +137,8 @@ fun ThreadScreen(
     }
     val replyFocusRequester = remember { FocusRequester() }
     val regenerating = postDetails?.post?.id in regeneratingPosts
-    val isSending = threadTaskState is AiTaskState.Loading
+    val loading = threadTaskState as? AiTaskState.Loading
+    val isSending = loading != null && loading.regeneratingCommentId == null
 
     val activeMentionToken = remember(replyValue) {
         extractActiveMentionQuery(replyValue)
@@ -241,7 +278,7 @@ fun ThreadScreen(
                                         onSendReply(trimmed)
                                     }
                                 },
-                                enabled = replyValue.text.isNotBlank() && !isSending,
+                                enabled = replyValue.text.isNotBlank() && loading == null,
                                 modifier = Modifier.testTag("thread_send_reply_button")
                             ) {
                                 if (isSending) {
@@ -301,7 +338,7 @@ fun ThreadScreen(
 
                     if (regenerating) return@LazyColumn
                     item(key = "thread_status") {
-                        AnimatedVisibility(visible = threadTaskState is AiTaskState.Loading) {
+                        AnimatedVisibility(visible = isSending) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                         AnimatedVisibility(visible = threadTaskState is AiTaskState.Error) {
@@ -353,6 +390,10 @@ fun ThreadScreen(
                         }
                     } else {
                         items(postDetails.comments, key = { it.id }) { comment ->
+                            if (loading?.regeneratingCommentId == comment.id) {
+                                PostSkeleton(Modifier.testTag("comment_card_${comment.id}"), isComment = true)
+                                return@items
+                            }
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
                                 color = MaterialTheme.colorScheme.surface,
@@ -435,6 +476,10 @@ fun ThreadScreen(
                                                     style = MaterialTheme.typography.labelMedium,
                                                     color = MaterialTheme.colorScheme.primary
                                                 )
+                                            }
+                                            if (!comment.isUserAuthor) {
+                                                Spacer(Modifier.weight(1f))
+                                                CommentOptionsMenu(comment, loading == null, onRegenerateComment)
                                             }
                                         }
                                     }

@@ -73,6 +73,48 @@ class PublishPostFlowTest {
     }
 
     @Test
+    fun regenerateOnlySelectedCommentAndRejectStaleWrites() = runBlocking {
+        seedUserAndCast()
+        val post = SocialPostEntity("post", "user", true, "Original")
+        val first = PostCommentEntity("first", post.id, "char_maya", false, "Maya", "maya",
+            textContent = "Nice!", createdAt = 100, dayIndex = 2, checkpoint = 7)
+        val mine = PostCommentEntity("mine", post.id, "user", true, "Me", "me",
+            textContent = "Thanks", createdAt = 200)
+        val later = first.copy(id = "later", textContent = "See you soon", createdAt = 300)
+        val thread = listOf(first, mine, later)
+        dao.upsertPost(post)
+        dao.upsertComments(thread)
+        assertTrue(runCatching { repository.regenerateComment(post.id, first.id) }.isFailure)
+        assertEquals(thread, dao.getCommentsForPostOnce(post.id))
+        val before = dao.captureBackupRows("dark").workspace
+        suspend fun replace(target: PostCommentEntity, parent: SocialPostEntity = post) =
+            dao.replaceAiComment(parent.id, parent.authorId, parent.textContent,
+                target.id, target.authorId, target.textContent, "Fresh")
+        assertEquals(0, replace(mine))
+        assertEquals(0, replace(later, post.copy(textContent = "Changed")))
+        assertEquals(1, replace(first))
+        assertEquals(0, replace(first))
+        val after = dao.captureBackupRows("dark").workspace
+        dao.replaceWorkspace(after)
+        assertEquals(before.copy(comments = listOf(first.copy(textContent = "Fresh"), mine, later)),
+            dao.captureBackupRows("dark").workspace)
+    }
+
+    @Test
+    fun regeneratedCommentMustBeFreshAndFromSameAuthor() {
+        val service = SocialAiService({ "" }, { "" })
+        val original = PostCommentEntity("a", "p", "maya", false, "Maya", "maya", textContent = "Nice!")
+        val thread = listOf(original, original.copy(id = "b", textContent = "Goodbye"))
+        fun parse(id: String, text: String) = service.parseRegeneratedComment(
+            """{"characterId":"$id","textContent":"$text"}""", original, thread)
+        assertEquals("Love the colors!", parse("maya", "Love the colors!"))
+        assertTrue(runCatching { parse("other", "Love the colors!") }.isFailure)
+        for (text in listOf("", "NICE!", "Goodbye")) {
+            assertTrue(runCatching { parse("maya", text) }.isFailure)
+        }
+    }
+
+    @Test
     fun failedRegenerationKeepsPostAndReplies() = runBlocking {
         seedUserAndCast()
         val post = SocialPostEntity("post", "char_maya", false, "Original")

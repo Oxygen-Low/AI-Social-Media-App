@@ -666,11 +666,13 @@ private fun PostOptionsMenu(
 }
 
 @Composable
-private fun PostSkeleton(modifier: Modifier) {
+internal fun PostSkeleton(modifier: Modifier, isComment: Boolean = false) {
     val brush = shimmerBrush()
     val bar = Modifier.height(14.dp).clip(RoundedCornerShape(7.dp)).background(brush)
     Surface(
-        modifier = modifier.fillMaxWidth().semantics { contentDescription = "Regenerating post" },
+        modifier = modifier.fillMaxWidth().semantics {
+            contentDescription = if (isComment) "Regenerating comment" else "Regenerating post"
+        },
         shape = MaterialTheme.shapes.large,
         border = BorderStroke(1.dp, LocalAiSocialMediaColors.current.cardBorder)
     ) {
@@ -684,6 +686,7 @@ private fun PostSkeleton(modifier: Modifier) {
                 }
             }
             Box(bar.fillMaxWidth())
+            if (isComment) return@Column
             Box(bar.fillMaxWidth(.9f))
             Box(bar.fillMaxWidth(.65f))
             Spacer(Modifier.height(8.dp))

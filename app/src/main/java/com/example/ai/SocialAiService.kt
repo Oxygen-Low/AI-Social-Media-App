@@ -1507,6 +1507,60 @@ class SocialAiService(
         )
     }
 
+    suspend fun regenerateComment(
+        user: UserProfileEntity,
+        author: AiCharacterEntity,
+        memory: AiMemory,
+        post: SocialPostEntity,
+        postAuthor: String?,
+        comments: List<PostCommentEntity>,
+        original: PostCommentEntity,
+        postBitmap: Bitmap?
+    ): String {
+        val index = comments.indexOf(original)
+        fun render(rows: List<PostCommentEntity>) = rows.joinToString("\n") {
+            "@${it.authorUsername}: ${it.textContent.take(240)}"
+        }
+        val prompt = """
+            Universe: ${formatUniverseBlock(user.universeDescription)}
+            Player: ${user.name} (@${user.username}${playerLoreSuffix(user)})
+            Established context:
+            ${memory.renderPublic(AiMemoryBudget.STANDARD, excludePostId = post.id)}
+
+            Post by @${postAuthor ?: "member"}: ${post.textContent}
+            Earlier comments:
+            ${render(comments.take(index).takeLast(25))}
+            Comment to rewrite: @${original.authorUsername}: ${original.textContent}
+            Later comments (for continuity only, do not respond to these):
+            ${render(comments.drop(index + 1).take(5))}
+
+            Rewrite only that comment as ${author.name} (@${author.username}, characterId="${author.id}").
+            Voice: ${descriptionDescriptor(author)}${relationshipDescriptor(author)}
+            Give a meaningfully different take in 1 or 2 short sentences. Preserve the original
+            intent, addressee and relevant @mentions. Keep later responses coherent.
+            Return only this author's new comment.
+        """.trimIndent()
+        val json = generateJsonText(
+            prompt, """{"characterId":string,"textContent":string}""", maxTokens = 512,
+            imageBitmap = postBitmap
+        )
+        return parseRegeneratedComment(json, original, comments)
+    }
+
+    internal fun parseRegeneratedComment(
+        json: String, original: PostCommentEntity, comments: List<PostCommentEntity>
+    ): String {
+        val item = JSONObject(json)
+        require(item.opt("textContent") is String)
+        val draft = parseCommentDraft(item, setOf(original.authorId))
+        check(draft != null && draft.characterId == original.authorId)
+        check(comments.none {
+            it.textContent.trim().equals(draft.textContent, ignoreCase = true) ||
+                commentsTooSimilar(it.textContent, draft.textContent)
+        }) { "No fresh comment returned." }
+        return draft.textContent
+    }
+
     suspend fun generateThreadReply(
         userProfile: UserProfileEntity,
         eligibleCharacters: List<AiCharacterEntity>,

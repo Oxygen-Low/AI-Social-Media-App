@@ -596,6 +596,7 @@ private fun AiSocialMediaApp(viewModel: AiSocialMediaViewModel) {
                             onRepost = { viewModel.toggleRepost(it) },
                             regeneratingPosts = regeneratingPosts,
                             onRegeneratePost = viewModel::regeneratePost,
+                            onRegenerateComment = viewModel::regenerateComment,
                             onRetryImage = { viewModel.retryPostImage(it) },
                             onSendReply = { reply -> viewModel.sendCommentReply(postId, reply) },
                             onDismissError = { viewModel.clearThreadError() },

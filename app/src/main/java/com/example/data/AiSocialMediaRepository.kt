@@ -2392,6 +2392,32 @@ class AiSocialMediaRepository(
         return thoughts to updatedCharacters
     }
 
+    suspend fun regenerateComment(postId: String, commentId: String) {
+        val epoch = currentWorkspaceEpoch()
+        val post = checkNotNull(dao.getPostOnce(postId))
+        val comments = dao.getCommentsForPostOnce(postId)
+        val original = comments.first { it.id == commentId }
+        require(!original.isUserAuthor)
+        val author = checkNotNull(dao.getCharacterOnce(original.authorId))
+        val user = checkNotNull(dao.getUserProfileOnce())
+        val postAuthor = if (post.isUserAuthor) user.username
+            else dao.getCharacterOnce(post.authorId)?.username
+        val replacement = aiService.regenerateComment(
+            user, author, loadAiMemory(), post, postAuthor, comments, original,
+            if (post.imageStatus == ImageStatus.READY.name) {
+                mediaStore.loadBitmap(post.imagePath, maxDimension = 1024)
+            } else null
+        )
+        slotSaveMutex.withLock {
+            if (!epochUnchanged(epoch)) return
+            check(dao.replaceAiComment(
+                post.id, post.authorId, post.textContent,
+                original.id, author.id, original.textContent, replacement
+            ) == 1) { "The original thread changed." }
+        }
+        autosaveCurrentToActiveSlot()
+    }
+
     suspend fun sendCommentAndGenerateReply(postId: String, replyText: String) {
         val user = dao.getUserProfileOnce() ?: UserProfileEntity(1, "Alex", "alex", "")
         val post = dao.getPostOnce(postId) ?: return
