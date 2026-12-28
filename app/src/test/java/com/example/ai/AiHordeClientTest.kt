@@ -2,7 +2,9 @@ package com.example.ai
 
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
@@ -14,9 +16,37 @@ class AiHordeClientTest {
         override fun disconnect() = Unit
         override fun usingProxy() = false
         override fun getResponseCode() = code
-        override fun getOutputStream() = ByteArrayOutputStream()
+        val requestBody = ByteArrayOutputStream()
+        override fun getOutputStream() = requestBody
         override fun getInputStream() = body.byteInputStream()
         override fun getErrorStream() = body.byteInputStream()
+    }
+
+    @Test
+    fun submissionUsesSmallerSquareOnlyForAnonymousKeys() = runTest {
+        for (key in listOf("", "  ", " 0000000000 ", " personal-key ")) {
+            val response = Response(URL("https://example.org"), 403, """{"message":"Access denied"}""")
+            val client = AiHordeClient({ key }, StandardTestDispatcher(testScheduler)) { response }
+            val error = runCatching { client.generateImage("test", 640, 640) }.exceptionOrNull()
+            assertEquals(403, (error as ProviderHttpException).httpCode)
+            assertTrue(error.message.orEmpty().endsWith("Access denied"))
+            val params = JSONObject(response.requestBody.toString("UTF-8")).getJSONObject("params")
+            val expected = if (key.trim() == "personal-key") 640 else 512
+            assertEquals(expected, params.getInt("width"))
+            assertEquals(expected, params.getInt("height"))
+            assertEquals(key.trim().ifBlank { "0000000000" }, response.getRequestProperty("apikey"))
+        }
+    }
+
+    @Test
+    fun upfrontKudosRejectionExplainsHowToRecover() = runTest {
+        val client = AiHordeClient({ "" }, StandardTestDispatcher(testScheduler)) { url ->
+            Response(url, 403, """{"rc":"KudosUpfront","message":"Insufficient balance"}""")
+        }
+        val error = runCatching { client.generateImage("test") }.exceptionOrNull()
+        assertEquals(403, (error as ProviderHttpException).httpCode)
+        assertTrue(error.message.orEmpty().contains("more kudos"))
+        assertTrue(error.message.orEmpty().contains("Try again later"))
     }
 
     @Test

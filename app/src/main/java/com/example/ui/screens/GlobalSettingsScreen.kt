@@ -613,8 +613,8 @@ fun GlobalSettingsScreen(
                                 label = { Text("AI Horde API key (optional)") },
                                 supportingText = {
                                     Text(
-                                        "For image generation. Leave blank to use the anonymous " +
-                                            "queue, which is much slower."
+                                        "Leave blank for 512×512 images in the slower anonymous queue. " +
+                                            "A personal key requests 640×640 images."
                                     )
                                 },
                                 visualTransformation = PasswordVisualTransformation(),

@@ -43,14 +43,16 @@ class AiHordeClient internal constructor(
     }
 
     private fun submit(prompt: String, width: Int, height: Int, apiKey: String): String {
+        // Larger anonymous requests can require upfront kudos during heavy demand.
+        val anonymous = apiKey == ANONYMOUS_KEY
         val body = JSONObject().apply {
             put("prompt", prompt)
             put(
                 "params",
                 JSONObject().apply {
                     put("cfg_scale", 7.0)
-                    put("width", width)
-                    put("height", height)
+                    put("width", if (anonymous) ANONYMOUS_SIZE else width)
+                    put("height", if (anonymous) ANONYMOUS_SIZE else height)
                     put("n", 1)
                 }
             )
@@ -207,6 +209,10 @@ class AiHordeClient internal constructor(
 
     private fun errorDetail(jsonText: String): String {
         val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return jsonText.take(200)
+        if (root.optString("rc") == "KudosUpfront") {
+            return "Demand is high and this request needs more kudos than are available. " +
+                "Try again later or use an AI Horde key with enough kudos."
+        }
         return root.optString("message").ifBlank { root.optString("error") }
             .ifBlank { jsonText.take(200) }
     }
@@ -214,6 +220,7 @@ class AiHordeClient internal constructor(
     private companion object {
         const val API_BASE = "https://stablehorde.net/api/v2"
         const val ANONYMOUS_KEY = "0000000000"
+        const val ANONYMOUS_SIZE = 512
         const val USER_AGENT = "AI-Social-Media-Android"
         const val CONNECT_TIMEOUT_MS = 15_000
         const val READ_TIMEOUT_MS = 30_000
